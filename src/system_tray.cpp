@@ -5,24 +5,36 @@
 // macros
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
 
+  /**
+   * @def TRAY_ICON
+   * @brief Path to the default system tray icon.
+   */
+  #define TRAY_ICON WEB_DIR "images/logo-sunshine.svg"
+  /**
+   * @def TRAY_ICON_PLAYING
+   * @brief Path to the system tray icon used while streaming.
+   */
+  #define TRAY_ICON_PLAYING WEB_DIR "images/sunshine-playing.svg"
+  /**
+   * @def TRAY_ICON_PAUSING
+   * @brief Path to the system tray icon used while streaming is paused.
+   */
+  #define TRAY_ICON_PAUSING WEB_DIR "images/sunshine-pausing.svg"
+  /**
+   * @def TRAY_ICON_LOCKED
+   * @brief Path to the system tray icon used for pairing requests.
+   */
+  #define TRAY_ICON_LOCKED WEB_DIR "images/sunshine-locked.svg"
+
   #if defined(_WIN32)
+    /**
+     * @def WIN32_LEAN_AND_MEAN
+     * @brief Macro for WIN32 LEAN AND MEAN.
+     */
     #define WIN32_LEAN_AND_MEAN
     #include <accctrl.h>
     #include <aclapi.h>
-    #define TRAY_ICON WEB_DIR "images/sunshine.ico"
-    #define TRAY_ICON_PLAYING WEB_DIR "images/sunshine-playing.ico"
-    #define TRAY_ICON_PAUSING WEB_DIR "images/sunshine-pausing.ico"
-    #define TRAY_ICON_LOCKED WEB_DIR "images/sunshine-locked.ico"
-  #elif defined(__linux__) || defined(linux) || defined(__linux) || defined(__FreeBSD__)
-    #define TRAY_ICON WEB_DIR "images/logo-sunshine.svg"
-    #define TRAY_ICON_PLAYING WEB_DIR "images/sunshine-playing.svg"
-    #define TRAY_ICON_PAUSING WEB_DIR "images/sunshine-pausing.svg"
-    #define TRAY_ICON_LOCKED WEB_DIR "images/sunshine-locked.svg"
   #elif defined(__APPLE__) || defined(__MACH__)
-    #define TRAY_ICON WEB_DIR "images/logo-sunshine-16.png"
-    #define TRAY_ICON_PLAYING WEB_DIR "images/sunshine-playing-16.png"
-    #define TRAY_ICON_PAUSING WEB_DIR "images/sunshine-pausing-16.png"
-    #define TRAY_ICON_LOCKED WEB_DIR "images/sunshine-locked-16.png"
     #include <CoreFoundation/CoreFoundation.h>
     #include <dispatch/dispatch.h>
     #include <unordered_map>
@@ -72,7 +84,6 @@ namespace system_tray {
     platf::open_url("https://www.paypal.com/paypalme/ReenigneArcher");
   }
 
-  #if defined(__linux__) || defined(linux) || defined(__linux) || defined(__FreeBSD__)
   /**
    * @brief Forwards Qt log messages to Sunshine's BOOST_LOG logger.
    * @param level Log level: 0=debug, 1=info, 2=warning, 3=error.
@@ -97,7 +108,6 @@ namespace system_tray {
         break;
     }
   }
-  #endif
 
   void tray_reset_display_device_config_cb([[maybe_unused]] struct tray_menu *item) {
     BOOST_LOG(info) << "Resetting display device config from system tray"sv;
@@ -156,6 +166,31 @@ namespace system_tray {
     .allIconPaths = {TRAY_ICON, TRAY_ICON_LOCKED, TRAY_ICON_PLAYING, TRAY_ICON_PAUSING},
   };
 
+  #ifdef SUNSHINE_TESTS
+  const struct tray &tray_data_for_testing() {
+    return tray;
+  }
+
+  bool tray_initialized_for_testing() {
+    return tray_initialized;
+  }
+
+  void reset_tray_data_for_testing() {
+    tray.icon = tray.allIconPaths[0];
+    tray.tooltip = PROJECT_NAME;
+    tray.notification_icon = nullptr;
+    tray.notification_text = nullptr;
+    tray.notification_title = nullptr;
+    tray.notification_cb = nullptr;
+  }
+  #endif
+
+  /**
+   * @brief Get resource path.
+   *
+   * @param relativePath Relative path.
+   * @return Absolute path to the resource file for the current platform bundle layout.
+   */
   const char *GetResourcePath(const char *relativePath) {
   #ifdef __APPLE__
     if (!relativePath || !*relativePath) {
@@ -281,9 +316,7 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[0];
   #endif
 
-  #if defined(__linux__) || defined(linux) || defined(__linux) || defined(__FreeBSD__)
     tray_set_log_callback(qt_log_to_boost);
-  #endif
 
     tray_set_app_info(PROJECT_NAME, PROJECT_NAME, PROJECT_FQDN);
 
@@ -419,7 +452,7 @@ namespace system_tray {
 
   int init_tray_threaded() {
     try {
-      auto tray_thread = std::thread(tray_thread_worker);
+      auto tray_thread = std::jthread(tray_thread_worker);
 
       // The tray thread doesn't require strong lifetime management.
       // It will exit asynchronously when tray_exit() is called.

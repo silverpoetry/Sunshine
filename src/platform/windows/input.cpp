@@ -2,7 +2,16 @@
  * @file src/platform/windows/input.cpp
  * @brief Definitions for input handling on Windows.
  */
-#define WINVER 0x0A00
+#ifndef DOXYGEN
+  #define WINVER 0x0A00
+#endif
+#ifdef DOXYGEN
+  /**
+   * @def CALLBACK
+   * @brief Windows callback calling convention marker.
+   */
+  #define CALLBACK
+#endif
 
 // platform includes
 #include <Windows.h>
@@ -29,8 +38,11 @@
 namespace platf {
   using namespace std::literals;
 
-  thread_local HDESK _lastKnownInputDesktop = nullptr;
+  thread_local HDESK _lastKnownInputDesktop = nullptr;  ///< Last known input desktop.
 
+  /**
+   * @brief Target touch port.
+   */
   constexpr touch_port_t target_touch_port {
     0,
     0,
@@ -65,9 +77,24 @@ namespace platf {
     return fn;
   }
 
+  /**
+   * @brief ViGEm client pointer released with `vigem_free`.
+   */
   using client_t = util::safe_ptr<_VIGEM_CLIENT_T, vigem_free>;
+  /**
+   * @brief ViGEm target pointer released with `vigem_target_free`.
+   */
   using target_t = util::safe_ptr<_VIGEM_TARGET_T, vigem_target_free>;
 
+  /**
+   * @brief Handle Xbox 360 virtual gamepad notification events.
+   *
+   * @param client ViGEm client.
+   * @param target ViGEm target.
+   * @param largeMotor Large motor strength.
+   * @param smallMotor Small motor strength.
+   * @param userdata User data pointer.
+   */
   void CALLBACK x360_notify(
     client_t::pointer client,
     target_t::pointer target,
@@ -77,6 +104,16 @@ namespace platf {
     void *userdata
   );
 
+  /**
+   * @brief Handle DualShock 4 virtual gamepad notification events.
+   *
+   * @param client ViGEm client.
+   * @param target ViGEm target.
+   * @param largeMotor Large motor strength.
+   * @param smallMotor Small motor strength.
+   * @param led_color Requested lightbar color.
+   * @param userdata User data pointer.
+   */
   void CALLBACK ds4_notify(
     client_t::pointer client,
     target_t::pointer target,
@@ -86,41 +123,62 @@ namespace platf {
     void *userdata
   );
 
+  /**
+   * @brief Last touch coordinates reported by a virtual gamepad.
+   */
   struct gp_touch_context_t {
-    uint8_t pointerIndex;
-    uint16_t x;
-    uint16_t y;
+    uint8_t pointerIndex;  ///< Pointer index.
+    uint16_t x;  ///< X.
+    uint16_t y;  ///< Y.
   };
 
+  /**
+   * @brief ViGEm target and report buffers for one virtual gamepad.
+   */
   struct gamepad_context_t {
-    target_t gp;
-    feedback_queue_t feedback_queue;
+    target_t gp;  ///< Gp.
+    feedback_queue_t feedback_queue;  ///< Feedback queue.
 
     union {
       XUSB_REPORT x360;
       DS4_REPORT_EX ds4;
-    } report;
+    } report;  ///< Current HID report for the virtual controller..
 
     // Map from pointer ID to pointer index
-    std::map<uint32_t, uint8_t> pointer_id_map;
-    uint8_t available_pointers;
+    std::map<uint32_t, uint8_t> pointer_id_map;  ///< Pointer ID map.
+    uint8_t available_pointers;  ///< Available pointers.
 
-    uint8_t client_relative_index;
+    uint8_t client_relative_index;  ///< Client relative index.
 
-    thread_pool_util::ThreadPool::task_id_t repeat_task {};
-    std::chrono::steady_clock::time_point last_report_ts;
+    thread_pool_util::ThreadPool::task_id_t repeat_task {};  ///< Repeat task.
+    std::chrono::steady_clock::time_point last_report_ts;  ///< Last report ts.
 
-    gamepad_feedback_msg_t last_rumble;
-    gamepad_feedback_msg_t last_rgb_led;
+    gamepad_feedback_msg_t last_rumble;  ///< Last rumble.
+    gamepad_feedback_msg_t last_rgb_led;  ///< Last RGB led.
   };
 
-  constexpr float EARTH_G = 9.80665f;
+  constexpr float EARTH_G = 9.80665f;  ///< Meters per second squared represented by one gravity unit.
 
+/**
+ * @def MPS2_TO_DS4_ACCEL(x)
+ * @brief Macro for MPS2 TO DS4 ACCEL.
+ */
 #define MPS2_TO_DS4_ACCEL(x) (int32_t) (((x) / EARTH_G) * 8192)
+/**
+ * @def DPS_TO_DS4_GYRO(x)
+ * @brief Macro for DPS TO DS4 GYRO.
+ */
 #define DPS_TO_DS4_GYRO(x) (int32_t) ((x) * (1024 / 64))
 
+/**
+ * @def APPLY_CALIBRATION(val, bias, scale)
+ * @brief Macro for APPLY CALIBRATION.
+ */
 #define APPLY_CALIBRATION(val, bias, scale) (int32_t) (((float) (val) + (bias)) / (scale))
 
+  /**
+   * @brief DS4 touch unused.
+   */
   constexpr DS4_TOUCH ds4_touch_unused = {
     .bPacketCounter = 0,
     .bIsUpTrackingNum1 = 0x80,
@@ -130,6 +188,9 @@ namespace platf {
   };
 
   // See https://github.com/ViGEm/ViGEmBus/blob/22835473d17fbf0c4d4bb2f2d42fd692b6e44df4/sys/Ds4Pdo.cpp#L153-L164
+  /**
+   * @brief DS4 report init ex.
+   */
   constexpr DS4_REPORT_EX ds4_report_init_ex = {
     {{.bThumbLX = 0x80,
       .bThumbLY = 0x80,
@@ -221,8 +282,16 @@ namespace platf {
     }
   }
 
+  /**
+   * @brief ViGEm client connection and virtual gamepad collection.
+   */
   class vigem_t {
   public:
+    /**
+     * @brief Connect to ViGEm and prepare virtual gamepad slots.
+     *
+     * @return 0 on success; nonzero or negative platform status on failure.
+     */
     int init() {
       // Probe ViGEm during startup to see if we can successfully attach gamepads. This will allow us to
       // immediately display the error message in the web UI even before the user tries to stream.
@@ -362,8 +431,7 @@ namespace platf {
           uint16_t normalizedSmallMotor = smallMotor << 8;
 
           // Don't resend duplicate rumble data
-          if (normalizedSmallMotor != gamepad.last_rumble.data.rumble.highfreq ||
-              normalizedLargeMotor != gamepad.last_rumble.data.rumble.lowfreq) {
+          if (normalizedSmallMotor != gamepad.last_rumble.data.rumble.highfreq || normalizedLargeMotor != gamepad.last_rumble.data.rumble.lowfreq) {
             // We have to use the client-relative index when communicating back to the client
             gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rumble(
               gamepad.client_relative_index,
@@ -391,9 +459,7 @@ namespace platf {
 
         if (gamepad.gp.get() == target) {
           // Don't resend duplicate RGB data
-          if (r != gamepad.last_rgb_led.data.rgb_led.r ||
-              g != gamepad.last_rgb_led.data.rgb_led.g ||
-              b != gamepad.last_rgb_led.data.rgb_led.b) {
+          if (r != gamepad.last_rgb_led.data.rgb_led.r || g != gamepad.last_rgb_led.data.rgb_led.g || b != gamepad.last_rgb_led.data.rgb_led.b) {
             // We have to use the client-relative index when communicating back to the client
             gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rgb_led(gamepad.client_relative_index, r, g, b);
             gamepad.feedback_queue->raise(msg);
@@ -405,7 +471,7 @@ namespace platf {
     }
 
     /**
-     * @brief vigem_t destructor.
+     * @brief Detach all virtual gamepads and disconnect from the ViGEm client.
      */
     ~vigem_t() {
       if (client) {
@@ -422,9 +488,9 @@ namespace platf {
       }
     }
 
-    std::vector<gamepad_context_t> gamepads;
+    std::vector<gamepad_context_t> gamepads;  ///< Virtual gamepads owned by this ViGEm connection.
 
-    client_t client;
+    client_t client;  ///< ViGEm client connection used to create virtual gamepads.
   };
 
   void CALLBACK x360_notify(
@@ -461,17 +527,20 @@ namespace platf {
     task_pool.push(&vigem_t::set_rgb_led, (vigem_t *) userdata, target, led_color.Red, led_color.Green, led_color.Blue);
   }
 
+  /**
+   * @brief Global inputtino device handles shared by clients.
+   */
   struct input_raw_t {
     ~input_raw_t() {
       delete vigem;
     }
 
-    vigem_t *vigem;
+    vigem_t *vigem;  ///< Vigem.
 
-    decltype(CreateSyntheticPointerDevice) *fnCreateSyntheticPointerDevice;
-    create_synthetic_pointer_device2_t fnCreateSyntheticPointerDevice2;
-    decltype(InjectSyntheticPointerInput) *fnInjectSyntheticPointerInput;
-    decltype(DestroySyntheticPointerDevice) *fnDestroySyntheticPointerDevice;
+    decltype(CreateSyntheticPointerDevice) *fnCreateSyntheticPointerDevice;  ///< Fn create synthetic pointer device.
+    create_synthetic_pointer_device2_t fnCreateSyntheticPointerDevice2;  ///< Optional precision-touchpad device creation entry point.
+    decltype(InjectSyntheticPointerInput) *fnInjectSyntheticPointerInput;  ///< Fn inject synthetic pointer input.
+    decltype(DestroySyntheticPointerDevice) *fnDestroySyntheticPointerDevice;  ///< Fn destroy synthetic pointer device.
   };
 
   input_t input() {
@@ -685,7 +754,15 @@ namespace platf {
     send_input(i);
   }
 
+  /**
+   * @brief Per-client inputtino devices for touch and pen input.
+   */
   struct client_input_raw_t: public client_input_t {
+    /**
+     * @brief Create per-client raw input devices for touch and pen events.
+     *
+     * @param input Platform input backend that receives the event.
+     */
     client_input_raw_t(input_t &input) {
       global = (input_raw_t *) input.get();
     }
@@ -719,25 +796,25 @@ namespace platf {
     // pen/touch events. To maintain separation, we expose separate pen and touch devices
     // for each client.
 
-    HSYNTHETICPOINTERDEVICE pen {};
-    POINTER_TYPE_INFO penInfo {};
-    thread_pool_util::ThreadPool::task_id_t penRepeatTask {};
+    HSYNTHETICPOINTERDEVICE pen {};  ///< Windows synthetic pointer device used for pen events.
+    POINTER_TYPE_INFO penInfo {};  ///< Pen info.
+    thread_pool_util::ThreadPool::task_id_t penRepeatTask {};  ///< Pen repeat task.
 
-    HSYNTHETICPOINTERDEVICE touch {};
-    POINTER_TYPE_INFO touchInfo[10] {};
-    UINT32 activeTouchSlots {};
-    thread_pool_util::ThreadPool::task_id_t touchRepeatTask {};
+    HSYNTHETICPOINTERDEVICE touch {};  ///< Windows synthetic pointer device used for touch events.
+    POINTER_TYPE_INFO touchInfo[10] {};  ///< Touch info.
+    UINT32 activeTouchSlots {};  ///< Active touch slots.
+    thread_pool_util::ThreadPool::task_id_t touchRepeatTask {};  ///< Touch repeat task.
 
-    HSYNTHETICPOINTERDEVICE touchpad {};
-    POINTER_TYPE_INFO touchpadInfo[5] {};
-    std::uint32_t touchpadClientPointerIds[5] {};
-    UINT32 activeTouchpadSlots {};
-    ULONG touchpadWidthHimetric {};
-    ULONG touchpadHeightHimetric {};
-    DWORD touchpadTimestampMs {};
-    std::uint64_t touchpadRepeatGeneration {};
-    thread_pool_util::ThreadPool::task_id_t touchpadRepeatTask {};
-    std::mutex touchpadMutex;
+    HSYNTHETICPOINTERDEVICE touchpad {};  ///< Windows synthetic precision-touchpad device.
+    POINTER_TYPE_INFO touchpadInfo[5] {};  ///< Active touchpad contacts.
+    std::uint32_t touchpadClientPointerIds[5] {};  ///< Client IDs assigned to touchpad slots.
+    UINT32 activeTouchpadSlots {};  ///< Number of active touchpad slots.
+    ULONG touchpadWidthHimetric {};  ///< Physical touchpad width in HIMETRIC units.
+    ULONG touchpadHeightHimetric {};  ///< Physical touchpad height in HIMETRIC units.
+    DWORD touchpadTimestampMs {};  ///< Timestamp of the last touchpad frame.
+    std::uint64_t touchpadRepeatGeneration {};  ///< Generation used to cancel stale repeat tasks.
+    thread_pool_util::ThreadPool::task_id_t touchpadRepeatTask {};  ///< Touchpad repeat task.
+    std::mutex touchpadMutex;  ///< Serializes touchpad frame and repeat processing.
   };
 
   /**
@@ -791,8 +868,7 @@ namespace platf {
 
     // Try to find a matching pointer ID
     for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); i++) {
-      if (raw->touchInfo[i].touchInfo.pointerInfo.pointerId == pointerId &&
-          raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+      if (raw->touchInfo[i].touchInfo.pointerInfo.pointerId == pointerId && raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
         if (eventType == LI_TOUCH_EVENT_DOWN && (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT)) {
           BOOST_LOG(warning) << "Pointer "sv << pointerId << " already down. Did the client drop an up/cancel event?"sv;
         }
@@ -962,7 +1038,7 @@ namespace platf {
   // Active pointer interactions sent via InjectSyntheticPointerInput() seem to be automatically
   // cancelled by Windows if not repeated/updated within about a second. To avoid this, refresh
   // the injected input periodically.
-  constexpr auto ISPI_REPEAT_INTERVAL = 50ms;
+  constexpr auto ISPI_REPEAT_INTERVAL = 50ms;  ///< Protocol or platform constant for ispi repeat interval.
 
   /**
    * @brief Repeats the current touch state to avoid the interactions timing out.
@@ -1022,7 +1098,7 @@ namespace platf {
   }
 
   // These are edge-triggered pointer state flags that should always be cleared next frame
-  constexpr auto EDGE_TRIGGERED_POINTER_FLAGS = POINTER_FLAG_DOWN | POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_UPDATE;
+  constexpr auto EDGE_TRIGGERED_POINTER_FLAGS = POINTER_FLAG_DOWN | POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_UPDATE;  ///< Protocol or platform constant for edge triggered pointer flags.
 
   constexpr ULONG HIMETRIC_PER_MM = 100;
   constexpr ULONG DEFAULT_TOUCHPAD_WIDTH_HIMETRIC = 92 * HIMETRIC_PER_MM;
@@ -1442,9 +1518,7 @@ namespace platf {
     auto raw = (client_input_raw_t *) input;
 
     // Bail if we're not running on an OS that supports virtual touch input
-    if (!raw->global->fnCreateSyntheticPointerDevice ||
-        !raw->global->fnInjectSyntheticPointerInput ||
-        !raw->global->fnDestroySyntheticPointerDevice) {
+    if (!raw->global->fnCreateSyntheticPointerDevice || !raw->global->fnInjectSyntheticPointerInput || !raw->global->fnDestroySyntheticPointerDevice) {
       BOOST_LOG(warning) << "Touch input requires Windows 10 1809 or later"sv;
       return;
     }
@@ -1568,9 +1642,7 @@ namespace platf {
     auto raw = (client_input_raw_t *) input;
 
     // Bail if we're not running on an OS that supports virtual pen input
-    if (!raw->global->fnCreateSyntheticPointerDevice ||
-        !raw->global->fnInjectSyntheticPointerInput ||
-        !raw->global->fnDestroySyntheticPointerDevice) {
+    if (!raw->global->fnCreateSyntheticPointerDevice || !raw->global->fnInjectSyntheticPointerInput || !raw->global->fnDestroySyntheticPointerDevice) {
       BOOST_LOG(warning) << "Pen input requires Windows 10 1809 or later"sv;
       return;
     }
@@ -1828,7 +1900,7 @@ namespace platf {
   }
 
   /**
-   * @brief Updates the X360 input report with the provided gamepad state.
+   * @brief Update an X360 report from Sunshine gamepad state.
    * @param gamepad The gamepad to update.
    * @param gamepad_state The gamepad button/axis state sent from the client.
    */
@@ -1958,7 +2030,7 @@ namespace platf {
   }
 
   /**
-   * @brief Updates the DS4 input report with the provided gamepad state.
+   * @brief Update a DS4 report from Sunshine gamepad state.
    * @param gamepad The gamepad to update.
    * @param gamepad_state The gamepad button/axis state sent from the client.
    */
@@ -2014,7 +2086,7 @@ namespace platf {
   }
 
   /**
-   * @brief Updates virtual gamepad with the provided gamepad state.
+   * @brief Submit updated Sunshine gamepad state to the virtual device.
    * @param input The input context.
    * @param nr The gamepad index to update.
    * @param gamepad_state The gamepad button/axis state sent from the client.
