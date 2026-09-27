@@ -6,6 +6,7 @@
 
 // standard includes
 #include <format>
+#include <utility>
 
 // platform includes
 #include <Audioclient.h>
@@ -613,9 +614,10 @@ namespace platf::audio {
      * @param frame_size Number of samples captured per audio frame.
      * @param channels_out Channels out.
      * @param continuous Whether silent audio should continue to be emitted.
+     * @param capture_device Endpoint device to capture from; the default render device is used when empty.
      * @return 0 on success; nonzero or negative platform status on failure.
      */
-    int init(std::uint32_t sample_rate, std::uint32_t frame_size, std::uint32_t channels_out, bool continuous) {
+    int init(std::uint32_t sample_rate, std::uint32_t frame_size, std::uint32_t channels_out, bool continuous, device_t capture_device) {
       audio_event.reset(CreateEventA(nullptr, FALSE, FALSE, nullptr));
       if (!audio_event) {
         BOOST_LOG(error) << "Couldn't create Event handle"sv;
@@ -646,7 +648,8 @@ namespace platf::audio {
         return -1;
       }
 
-      auto device = default_device(device_enum);
+      select_capture_device(std::move(capture_device));
+
       if (!device) {
         return -1;
       }
@@ -722,6 +725,20 @@ namespace platf::audio {
       return 0;
     }
 
+    /**
+     * @brief Select the endpoint used by this capture stream.
+     *
+     * @param capture_device Explicit endpoint to capture, or an empty pointer to follow the default endpoint.
+     */
+    void select_capture_device(device_t capture_device) {
+      follows_default_device = !capture_device;
+      if (follows_default_device) {
+        device = default_device(device_enum);
+      } else {
+        device = std::move(capture_device);
+      }
+    }
+
     ~mic_wasapi_t() override {
       if (device_enum) {
         device_enum->UnregisterEndpointNotificationCallback(&endpt_notification);
@@ -758,8 +775,11 @@ namespace platf::audio {
           (*default_endpt_changed_cb)();
         }
 
-        // Reinitialize to pick up the new default device
-        return capture_e::reinit;
+        // Reinitialize to pick up the new default device, unless capture is
+        // pinned to an explicitly requested sink
+        if (follows_default_device) {
+          return capture_e::reinit;
+        }
       }
 
       status = WaitForSingleObjectEx(audio_event.get(), default_latency_ms, FALSE);
@@ -847,6 +867,7 @@ namespace platf::audio {
     float *sample_buf_pos;  ///< Current write position in `sample_buf`.
     int channels;  ///< Number of channels in the capture format.
     bool continuous_audio;  ///< Whether audio packets continue during silence.
+    bool follows_default_device;  ///< Whether capture follows the default render device rather than an explicit sink.
 
     HANDLE mmcss_task_handle = nullptr;  ///< MMCSS task handle for the audio capture thread.
   };
@@ -939,6 +960,34 @@ namespace platf::audio {
     }
 
     /**
+     * @brief Resolve a sink name to the audio endpoint device it refers to.
+     *
+     * @param sink Sink name, virtual sink descriptor, or device identifier.
+     * @return Endpoint device to capture from, or an empty pointer if the sink couldn't be resolved.
+     */
+    device_t get_sink_device(const std::string &sink) {
+      std::wstring device_id;
+      if (auto virtual_sink_info = extract_virtual_sink_info(sink)) {
+        device_id = virtual_sink_info->first;
+      } else if (auto matched = find_device_id(match_all_fields(utf_utils::from_utf8(sink)))) {
+        device_id = matched->second;
+      } else {
+        return nullptr;
+      }
+
+      device_t device;
+      if (FAILED(device_enum->GetDevice(device_id.c_str(), &device))) {
+        return nullptr;
+      }
+
+      if (DWORD device_state {}; FAILED(device->GetState(&device_state)) || device_state != DEVICE_STATE_ACTIVE) {
+        return nullptr;
+      }
+
+      return device;
+    }
+
+    /**
      * @brief Create a microphone capture stream for the requested layout.
      *
      * @param mapping Opus channel mapping table for the requested layout.
@@ -952,7 +1001,25 @@ namespace platf::audio {
     std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous_audio, [[maybe_unused]] bool host_audio_enabled) override {
       auto mic = std::make_unique<mic_wasapi_t>();
 
-      if (mic->init(sample_rate, frame_size, channels, continuous_audio)) {
+      // Prefer the sink that was assigned to this capture session since it accounts
+      // for the priority between virtual and configured sinks.
+      const auto &requested_sink = assigned_sink.empty() ? config::audio.sink : assigned_sink;
+
+      // Capture the requested sink directly instead of relying on it being the default
+      // render device, so that capture keeps working when the default device differs
+      // from the sink or changes during the session.
+      device_t capture_device;
+      if (!requested_sink.empty()) {
+        capture_device = get_sink_device(requested_sink);
+        if (!capture_device) {
+          BOOST_LOG(error) << "Couldn't resolve audio sink ["sv << requested_sink << "] to a capture device"sv;
+          return nullptr;
+        }
+
+        BOOST_LOG(info) << "Capturing audio from sink ["sv << requested_sink << ']';
+      }
+
+      if (mic->init(sample_rate, frame_size, channels, continuous_audio, std::move(capture_device))) {
         return nullptr;
       }
 
@@ -1370,7 +1437,7 @@ namespace platf::audio {
 
     policy_t policy;  ///< Windows policy configuration interface used to switch default audio devices.
     audio::device_enum_t device_enum;  ///< Device enumerator used to query and watch audio endpoints.
-    std::string assigned_sink;  ///< Virtual sink assigned while Sunshine captures host audio.
+    std::string assigned_sink;  ///< Sink assigned while Sunshine captures host audio, captured directly by the microphone.
   };
 
   namespace {
@@ -1396,16 +1463,10 @@ namespace platf::audio {
 
     bool equal_insensitive(std::wstring_view left, std::wstring_view right) {
       return left.size() == right.size() &&
-             CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
-                                  right.data(), static_cast<int>(right.size()),
-                                  TRUE) == CSTR_EQUAL;
+             CompareStringOrdinal(left.data(), static_cast<int>(left.size()), right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
     }
 
-    bool matches_microphone_endpoint(const std::wstring &configured,
-                                     const wchar_t *device_id,
-                                     const wchar_t *friendly_name,
-                                     const wchar_t *adapter_name,
-                                     const wchar_t *description) {
+    bool matches_microphone_endpoint(const std::wstring &configured, const wchar_t *device_id, const wchar_t *friendly_name, const wchar_t *adapter_name, const wchar_t *description) {
       if (!configured.empty()) {
         return (device_id && equal_insensitive(configured, device_id)) ||
                (friendly_name && equal_insensitive(configured, friendly_name)) ||
@@ -1420,9 +1481,7 @@ namespace platf::audio {
         L"VB-Audio Virtual Cable"sv,
       };
       for (const auto name : known_names) {
-        if ((friendly_name && equal_insensitive(name, friendly_name)) ||
-            (adapter_name && equal_insensitive(name, adapter_name)) ||
-            (description && equal_insensitive(name, description))) {
+        if ((friendly_name && equal_insensitive(name, friendly_name)) || (adapter_name && equal_insensitive(name, adapter_name)) || (description && equal_insensitive(name, description))) {
           return true;
         }
       }
@@ -1434,9 +1493,7 @@ namespace platf::audio {
              equal_insensitive(adapter_name, L"Steam Streaming Microphone"sv);
     }
 
-    device_t find_microphone_endpoint(device_enum_t &enumerator,
-                                      const std::string &configured_name,
-                                      bool *is_steam = nullptr) {
+    device_t find_microphone_endpoint(device_enum_t &enumerator, const std::string &configured_name, bool *is_steam = nullptr) {
       collection_t collection;
       if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection))) {
         return nullptr;
@@ -1456,19 +1513,14 @@ namespace platf::audio {
         prop_var_t friendly_name;
         prop_var_t adapter_name;
         prop_var_t description;
-        if (FAILED(device->GetId(&id)) ||
-            FAILED(device->OpenPropertyStore(STGM_READ, &properties))) {
+        if (FAILED(device->GetId(&id)) || FAILED(device->OpenPropertyStore(STGM_READ, &properties))) {
           continue;
         }
 
         properties->GetValue(PKEY_Device_FriendlyName, &friendly_name.prop);
         properties->GetValue(PKEY_DeviceInterface_FriendlyName, &adapter_name.prop);
         properties->GetValue(PKEY_Device_DeviceDesc, &description.prop);
-        if (matches_microphone_endpoint(
-              configured, id.get(),
-              friendly_name.prop.vt == VT_LPWSTR ? friendly_name.prop.pwszVal : nullptr,
-              adapter_name.prop.vt == VT_LPWSTR ? adapter_name.prop.pwszVal : nullptr,
-              description.prop.vt == VT_LPWSTR ? description.prop.pwszVal : nullptr)) {
+        if (matches_microphone_endpoint(configured, id.get(), friendly_name.prop.vt == VT_LPWSTR ? friendly_name.prop.pwszVal : nullptr, adapter_name.prop.vt == VT_LPWSTR ? adapter_name.prop.pwszVal : nullptr, description.prop.vt == VT_LPWSTR ? description.prop.pwszVal : nullptr)) {
           if (is_steam) {
             *is_steam = adapter_name.prop.vt == VT_LPWSTR &&
                         is_steam_microphone_endpoint(adapter_name.prop.pwszVal);
@@ -1487,35 +1539,25 @@ namespace platf::audio {
         }
         media_foundation_started = true;
 
-        if (FAILED(CoCreateInstance(
-              CLSID_CResamplerMediaObject, nullptr, CLSCTX_INPROC_SERVER,
-              IID_IMFTransform, reinterpret_cast<void **>(&transform)))) {
+        if (FAILED(CoCreateInstance(CLSID_CResamplerMediaObject, nullptr, CLSCTX_INPROC_SERVER, IID_IMFTransform, reinterpret_cast<void **>(&transform)))) {
           return false;
         }
 
         mf_media_type_t input_type;
         mf_media_type_t output_type;
-        if (!create_media_type(ML_MICROPHONE_SAMPLE_RATE, input_type) ||
-            !create_media_type(steam_microphone_sample_rate, output_type) ||
-            FAILED(transform->SetInputType(0, input_type.get(), 0)) ||
-            FAILED(transform->SetOutputType(0, output_type.get(), 0)) ||
-            FAILED(transform->GetOutputStreamInfo(0, &output_stream_info)) ||
-            FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
-            FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) {
+        if (!create_media_type(ML_MICROPHONE_SAMPLE_RATE, input_type) || !create_media_type(steam_microphone_sample_rate, output_type) || FAILED(transform->SetInputType(0, input_type.get(), 0)) || FAILED(transform->SetOutputType(0, output_type.get(), 0)) || FAILED(transform->GetOutputStreamInfo(0, &output_stream_info)) || FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) || FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) {
           return false;
         }
         return true;
       }
 
-      bool process(const std::int16_t *samples, std::size_t frame_count,
-                   std::vector<std::int16_t> &output) {
+      bool process(const std::int16_t *samples, std::size_t frame_count, std::vector<std::int16_t> &output) {
         output.clear();
 
         mf_sample_t input_sample;
         mf_buffer_t input_buffer;
         const auto input_bytes = static_cast<DWORD>(frame_count * sizeof(*samples));
-        if (FAILED(MFCreateSample(&input_sample)) ||
-            FAILED(MFCreateMemoryBuffer(input_bytes, &input_buffer))) {
+        if (FAILED(MFCreateSample(&input_sample)) || FAILED(MFCreateMemoryBuffer(input_bytes, &input_buffer))) {
           return false;
         }
 
@@ -1528,8 +1570,7 @@ namespace platf::audio {
           return false;
         }
 
-        if (FAILED(input_buffer->SetCurrentLength(input_bytes)) ||
-            FAILED(input_sample->AddBuffer(input_buffer.get()))) {
+        if (FAILED(input_buffer->SetCurrentLength(input_bytes)) || FAILED(input_sample->AddBuffer(input_buffer.get()))) {
           return false;
         }
 
@@ -1545,8 +1586,7 @@ namespace platf::audio {
 
       bool drain(std::vector<std::int16_t> &output) {
         output.clear();
-        if (FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)) ||
-            FAILED(transform->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0))) {
+        if (FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)) || FAILED(transform->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0))) {
           return false;
         }
         return read_available_output(output);
@@ -1573,11 +1613,17 @@ namespace platf::audio {
                SUCCEEDED(media_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)) &&
                SUCCEEDED(media_type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, sizeof(std::int16_t))) &&
                SUCCEEDED(media_type->SetUINT32(
-                 MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sample_rate * sizeof(std::int16_t))) &&
+                 MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                 sample_rate * sizeof(std::int16_t)
+               )) &&
                SUCCEEDED(media_type->SetUINT32(
-                 MF_MT_AUDIO_BITS_PER_SAMPLE, sizeof(std::int16_t) * 8)) &&
+                 MF_MT_AUDIO_BITS_PER_SAMPLE,
+                 sizeof(std::int16_t) * 8
+               )) &&
                SUCCEEDED(media_type->SetUINT32(
-                 MF_MT_AUDIO_CHANNEL_MASK, SPEAKER_FRONT_CENTER)) &&
+                 MF_MT_AUDIO_CHANNEL_MASK,
+                 SPEAKER_FRONT_CENTER
+               )) &&
                SUCCEEDED(media_type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE));
       }
 
@@ -1590,10 +1636,10 @@ namespace platf::audio {
 
           if (!transform_provides_samples) {
             const auto buffer_size = std::max<DWORD>(
-              output_stream_info.cbSize, ML_MICROPHONE_FRAME_SAMPLES * sizeof(std::int16_t) * 2);
-            if (FAILED(MFCreateSample(&supplied_sample)) ||
-                FAILED(MFCreateMemoryBuffer(buffer_size, &supplied_buffer)) ||
-                FAILED(supplied_sample->AddBuffer(supplied_buffer.get()))) {
+              output_stream_info.cbSize,
+              ML_MICROPHONE_FRAME_SAMPLES * sizeof(std::int16_t) * 2
+            );
+            if (FAILED(MFCreateSample(&supplied_sample)) || FAILED(MFCreateMemoryBuffer(buffer_size, &supplied_buffer)) || FAILED(supplied_sample->AddBuffer(supplied_buffer.get()))) {
               return false;
             }
           }
@@ -1603,7 +1649,11 @@ namespace platf::audio {
           output_data.pSample = supplied_sample.get();
           DWORD process_status = 0;
           const auto status = transform->ProcessOutput(
-            0, 1, &output_data, &process_status);
+            0,
+            1,
+            &output_data,
+            &process_status
+          );
 
           if (output_data.pEvents) {
             output_data.pEvents->Release();
@@ -1673,18 +1723,16 @@ namespace platf::audio {
           return false;
         }
 
-        if (FAILED(CoCreateInstance(
-              CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL,
-              IID_IMMDeviceEnumerator, reinterpret_cast<void **>(&enumerator)))) {
+        if (FAILED(CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, IID_IMMDeviceEnumerator, reinterpret_cast<void **>(&enumerator)))) {
           return false;
         }
 
         auto device = find_microphone_endpoint(
-          enumerator, configured_name, &steam_microphone_endpoint);
-        if (!device ||
-            FAILED(device->Activate(
-              IID_IAudioClient, CLSCTX_ALL, nullptr,
-              reinterpret_cast<void **>(&client)))) {
+          enumerator,
+          configured_name,
+          &steam_microphone_endpoint
+        );
+        if (!device || FAILED(device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&client)))) {
           return false;
         }
 
@@ -1736,8 +1784,7 @@ namespace platf::audio {
     private:
       bool init_standard_endpoint() {
         wave_format_t mix_format;
-        if (FAILED(client->GetMixFormat(&mix_format)) ||
-            (mix_format->nChannels != 1 && mix_format->nChannels != 2)) {
+        if (FAILED(client->GetMixFormat(&mix_format)) || (mix_format->nChannels != 1 && mix_format->nChannels != 2)) {
           BOOST_LOG(error) << "Virtual microphone endpoint must use a mono or stereo mix format"sv;
           return false;
         }
@@ -1752,18 +1799,7 @@ namespace platf::audio {
         format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
 
         event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-        if (!event ||
-            FAILED(client->Initialize(
-              AUDCLNT_SHAREMODE_SHARED,
-              AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-              0, 0, &format, nullptr)) ||
-            FAILED(client->SetEventHandle(event.get())) ||
-            FAILED(client->GetBufferSize(&buffer_frames)) ||
-            FAILED(client->GetService(
-              IID_IAudioRenderClient, reinterpret_cast<void **>(&render))) ||
-            FAILED(client->Start())) {
+        if (!event || FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 0, 0, &format, nullptr)) || FAILED(client->SetEventHandle(event.get())) || FAILED(client->GetBufferSize(&buffer_frames)) || FAILED(client->GetService(IID_IAudioRenderClient, reinterpret_cast<void **>(&render))) || FAILED(client->Start())) {
           return false;
         }
 
@@ -1787,14 +1823,7 @@ namespace platf::audio {
         format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
 
         channel_count = format.nChannels;
-        if (!resampler.init() ||
-            FAILED(client->Initialize(
-              AUDCLNT_SHAREMODE_EXCLUSIVE, 0,
-              buffer_duration, 0, &format, nullptr)) ||
-            FAILED(client->GetBufferSize(&buffer_frames)) ||
-            FAILED(client->GetService(
-              IID_IAudioRenderClient, reinterpret_cast<void **>(&render))) ||
-            FAILED(client->Start())) {
+        if (!resampler.init() || FAILED(client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, buffer_duration, 0, &format, nullptr)) || FAILED(client->GetBufferSize(&buffer_frames)) || FAILED(client->GetService(IID_IAudioRenderClient, reinterpret_cast<void **>(&render))) || FAILED(client->Start())) {
           return false;
         }
 
@@ -1820,7 +1849,8 @@ namespace platf::audio {
           }
 
           const auto chunk = static_cast<UINT32>(
-            std::min<std::size_t>(available, frame_count));
+            std::min<std::size_t>(available, frame_count)
+          );
           BYTE *output = nullptr;
           if (FAILED(render->GetBuffer(chunk, &output))) {
             return false;
@@ -1848,8 +1878,7 @@ namespace platf::audio {
           return WaitForSingleObject(event.get(), timeout_ms) == WAIT_OBJECT_0;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(
-          std::min<DWORD>(timeout_ms, 2)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<DWORD>(timeout_ms, 2)));
         return true;
       }
 
@@ -1865,6 +1894,100 @@ namespace platf::audio {
       bool started {};
     };
   }  // namespace
+
+#ifdef SUNSHINE_TESTS
+  namespace tests {
+    /**
+     * @brief Resolve a sink through the production Windows endpoint lookup.
+     *
+     * @param sink Sink name, virtual sink descriptor, or device identifier.
+     * @param device_enum Device enumerator supplied by the test.
+     * @return `true` when the sink resolves to an active endpoint.
+     */
+    bool sink_device_available(const std::string &sink, IMMDeviceEnumerator *device_enum) {
+      audio_control_t control;
+      device_enum->AddRef();
+      control.device_enum.reset(device_enum);
+      return static_cast<bool>(control.get_sink_device(sink));
+    }
+
+    /**
+     * @brief Exercise microphone creation with controlled assigned and configured sinks.
+     *
+     * @param assigned_sink Sink selected by the shared audio context.
+     * @param configured_sink Sink configured by the user.
+     * @param device_enum Device enumerator supplied by the test.
+     * @return `true` when microphone initialization succeeds.
+     */
+    bool microphone_available(const std::string &assigned_sink, const std::string &configured_sink, IMMDeviceEnumerator *device_enum) {
+      audio_control_t control;
+      device_enum->AddRef();
+      control.device_enum.reset(device_enum);
+      control.assigned_sink = assigned_sink;
+
+      auto previous_configured_sink = std::exchange(config::audio.sink, configured_sink);
+      auto microphone = control.microphone(nullptr, 2, 48000, 240, false, false);
+      config::audio.sink = std::move(previous_configured_sink);
+      return static_cast<bool>(microphone);
+    }
+
+    /**
+     * @brief Select a default or explicit capture endpoint through the production selection path.
+     *
+     * @param device_enum Device enumerator supplied by the test.
+     * @param capture_device Explicit endpoint, or `nullptr` to select the default endpoint.
+     * @return `true` when capture follows the default endpoint.
+     */
+    bool capture_follows_default_device(IMMDeviceEnumerator *device_enum, IMMDevice *capture_device) {
+      mic_wasapi_t microphone;
+      device_enum->AddRef();
+      microphone.device_enum.reset(device_enum);
+
+      device_t selected_device;
+      if (capture_device) {
+        capture_device->AddRef();
+        selected_device.reset(capture_device);
+      }
+
+      microphone.select_capture_device(std::move(selected_device));
+      return microphone.follows_default_device;
+    }
+
+    /**
+     * @brief Exercise the production default-device-change path without live audio hardware.
+     *
+     * @param follows_default_device Whether the capture follows the default render endpoint.
+     * @param install_callback Whether to install a default-device-change callback.
+     * @param render_device_changed Whether to signal a render rather than capture endpoint change.
+     * @param callback_count Receives the number of callback invocations.
+     * @return Capture result produced after processing the notification.
+     */
+    capture_e simulate_default_device_change(bool follows_default_device, bool install_callback, bool render_device_changed, int &callback_count) {
+      mic_wasapi_t mic;
+      mic.audio_event.reset(CreateEventA(nullptr, FALSE, FALSE, nullptr));
+      mic.default_latency_ms = 0;
+      mic.sample_buf = util::buffer_t<float> {1};
+      mic.sample_buf_pos = std::begin(mic.sample_buf);
+      mic.continuous_audio = false;
+      mic.follows_default_device = follows_default_device;
+
+      if (install_callback) {
+        mic.default_endpt_changed_cb = [&callback_count] {
+          ++callback_count;
+        };
+      }
+
+      mic.endpt_notification.OnDefaultDeviceChanged(
+        render_device_changed ? eRender : eCapture,
+        eConsole,
+        nullptr
+      );
+
+      std::vector<float> sample(1);
+      return mic.sample(sample);
+    }
+  }  // namespace tests
+#endif
 }  // namespace platf::audio
 
 namespace platf {
@@ -1911,9 +2034,7 @@ namespace platf {
     }
 
     audio::device_enum_t enumerator;
-    if (FAILED(CoCreateInstance(
-          CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL,
-          IID_IMMDeviceEnumerator, reinterpret_cast<void **>(&enumerator)))) {
+    if (FAILED(CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, IID_IMMDeviceEnumerator, reinterpret_cast<void **>(&enumerator)))) {
       return false;
     }
     return static_cast<bool>(audio::find_microphone_endpoint(enumerator, device_name));

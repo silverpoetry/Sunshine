@@ -4,6 +4,16 @@
  */
 #pragma once
 
+// standard includes
+#include <string>
+#include <string_view>
+
+#ifdef _WIN32
+namespace lvh {
+  struct LicenseStatus;
+}
+#endif
+
 /**
  * @brief Handles the system tray icon and notification system.
  */
@@ -31,6 +41,20 @@ namespace system_tray {
    * @param item The tray menu item.
    */
   void tray_donate_paypal_cb([[maybe_unused]] struct tray_menu *item);
+
+#ifdef _WIN32
+  /**
+   * @brief Callback for opening Virtual HID Driver license settings in the Web UI.
+   * @param item The tray menu item.
+   */
+  void tray_virtualhid_license_cb([[maybe_unused]] struct tray_menu *item);
+
+  /**
+   * @brief Callback for opening the latest Virtual HID Driver release.
+   * @param item The tray menu item.
+   */
+  void tray_virtualhid_download_cb([[maybe_unused]] struct tray_menu *item);
+#endif
 
   /**
    * @brief Callback for resetting display device configuration.
@@ -91,6 +115,44 @@ namespace system_tray {
    */
   void update_tray_require_pin();
 
+#ifdef _WIN32
+  /**
+   * @brief Update the Virtual HID Driver license submenu and optional notification.
+   *
+   * @param license Latest machine license details.
+   * @param notify_if_unlicensed Whether to notify the user when the machine is not activated and ViGEmBus is not exclusively selected.
+   */
+  void update_tray_virtualhid_license(const lvh::LicenseStatus &license, bool notify_if_unlicensed);
+
+  /**
+   * @brief Query the Virtual HID Driver license and prepare the startup tray state.
+   */
+  void prepare_tray_virtualhid_license();
+
+  /**
+   * @brief Show an update notification for an unsupported Virtual HID Driver.
+   *
+   * Existing notifications are preserved while the driver choice is unset, when ViGEmBus is exclusively selected,
+   * or when the driver is absent or supported.
+   *
+   * @param installed Whether the driver is installed.
+   * @param version Installed driver version.
+   * @param version_compatible Whether Sunshine supports the installed version.
+   * @param supported_versions User-visible supported version range.
+   */
+  void update_tray_virtualhid_driver(
+    bool installed,
+    std::string_view version,
+    bool version_compatible,
+    std::string_view supported_versions
+  );
+
+  /**
+   * @brief Query the Virtual HID Driver version and prepare its startup notification.
+   */
+  void prepare_tray_virtualhid_driver();
+#endif
+
   /**
    * @brief Initializes and runs the system tray in a separate thread.
    * @return 0 if initialization was successful, non-zero otherwise.
@@ -116,5 +178,18 @@ namespace system_tray {
    * @brief Restore the persistent tray data to its initial state between tests.
    */
   void reset_tray_data_for_testing();
+
+  /**
+   * @brief Resolve a tray resource path using the production platform logic.
+   *
+   * @param relative_path Resource path relative to the executable or application bundle.
+   * @return Stable resource path used by the tray backend.
+   */
+  const char *resource_path_for_testing(const char *relative_path);
+
+  /**
+   * @brief Resolve all tray icon paths using the production platform logic.
+   */
+  void resolve_tray_icon_paths_for_testing();
 #endif
 }  // namespace system_tray

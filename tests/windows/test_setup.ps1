@@ -44,8 +44,7 @@ $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($setupPath, [ref]$tokens, [ref]$errors)
 Assert-SetupTest ($errors.Count -eq 0) 'Main setup script parses successfully'
-$functionAst = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-ScriptIfExist' }, $true)
-. ([scriptblock]::Create($functionAst.Extent.Text))
+. (Join-Path $RepositoryRoot 'src_assets/windows/misc/sunshine-setup-process.ps1')
 function Write-LogMessage { param($Message, $Level, $Color) }
 
 New-Item -ItemType Directory -Path $WorkDirectory -Force | Out-Null

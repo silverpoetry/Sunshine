@@ -4,12 +4,15 @@
  */
 
 // standard includes
+#include <cstring>
 #include <fstream>
 #include <future>
 #include <limits>
 #include <new>
+#include <optional>
 #include <queue>
 #include <unordered_map>
+#include <utility>
 
 // lib includes
 #include <boost/endian/arithmetic.hpp>
@@ -58,6 +61,7 @@ constexpr int IDX_SET_RGB_LED = 14;  ///< Control-stream message index for set r
 constexpr int IDX_SET_ADAPTIVE_TRIGGERS = 15;  ///< Control-stream message index for set adaptive triggers.
 constexpr int IDX_NATIVE_CURSOR = 16;  ///< Control-stream message index for native cursor updates.
 constexpr int IDX_CLIPBOARD = 17;  ///< Control-stream message index for clipboard synchronization.
+constexpr int IDX_SET_PLAYER_LEDS = 18;  ///< Control-stream message index for set player indicator LEDs.
 
 static const short packetTypes[] = {
   0x0305,  // Start A
@@ -78,6 +82,7 @@ static const short packetTypes[] = {
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Native cursor update (Sunshine protocol extension)
   0x3001,  // Clipboard sync (Sunshine protocol extension)
+  0x5504,  // Player LEDs; mutually exclusive with negotiated native cursor updates.
 };
 
 namespace asio = boost::asio;
@@ -118,7 +123,7 @@ namespace stream {
       const bool supports_files =
         (capabilities &
          (LI_CLIPBOARD_CAP_FILES | LI_CLIPBOARD_CAP_FILE_STREAMS)) ==
-          (LI_CLIPBOARD_CAP_FILES | LI_CLIPBOARD_CAP_FILE_STREAMS);
+        (LI_CLIPBOARD_CAP_FILES | LI_CLIPBOARD_CAP_FILE_STREAMS);
       if (origin_id == 0 || (!supports_blobs && !supports_files)) {
         return;
       }
@@ -138,7 +143,7 @@ namespace stream {
       const bool supports_files =
         (capabilities &
          (LI_CLIPBOARD_CAP_FILES | LI_CLIPBOARD_CAP_FILE_STREAMS)) ==
-          (LI_CLIPBOARD_CAP_FILES | LI_CLIPBOARD_CAP_FILE_STREAMS);
+        (LI_CLIPBOARD_CAP_FILES | LI_CLIPBOARD_CAP_FILE_STREAMS);
       if (origin_id == 0 || (!supports_blobs && !supports_files)) {
         return;
       }
@@ -148,16 +153,13 @@ namespace stream {
         auto position = clipboard_active_origins.find(origin_id);
         if (position != clipboard_active_origins.end()) {
           auto &state = position->second;
-          if (supports_files &&
-              state.file_sessions != 0 &&
-              --state.file_sessions == 0) {
+          if (supports_files && state.file_sessions != 0 && --state.file_sessions == 0) {
             release_files = true;
           }
           if (supports_blobs && state.blob_sessions != 0) {
             --state.blob_sessions;
           }
-          if (state.blob_sessions == 0 &&
-              state.file_sessions == 0) {
+          if (state.blob_sessions == 0 && state.file_sessions == 0) {
             clipboard_active_origins.erase(position);
           }
         }
@@ -347,6 +349,17 @@ namespace stream {
     std::uint8_t r;  ///< Red LED channel.
     std::uint8_t g;  ///< Green LED channel.
     std::uint8_t b;  ///< Blue LED channel.
+  };
+
+  /**
+   * @brief Control payload that sets controller player indicator LEDs.
+   */
+  struct control_set_player_leds_t {
+    control_header_v2 header;  ///< Control message header preceding this payload.
+
+    std::uint16_t id;  ///< Controller identifier associated with this message.
+    std::uint8_t solid;  ///< Four-bit mask of solid player indicators.
+    std::uint8_t flashing;  ///< Four-bit mask of flashing player indicators.
   };
 
   /**
@@ -621,53 +634,53 @@ namespace stream {
     boost::asio::ip::address localAddress;  ///< Local address.
 
     struct {
-      std::string ping_payload;
+      std::string ping_payload;  ///< Payload expected from video-channel ping packets.
 
-      int lowseq;
-      udp::endpoint peer;
+      int lowseq;  ///< Next base sequence number for video RTP packets.
+      udp::endpoint peer;  ///< Client UDP endpoint for the video channel.
 
-      std::optional<crypto::cipher::gcm_t> cipher;
-      std::uint64_t gcm_iv_counter;
+      std::optional<crypto::cipher::gcm_t> cipher;  ///< Optional AES-GCM cipher for encrypted video packets.
+      std::uint64_t gcm_iv_counter;  ///< Counter incorporated into video AES-GCM initialization vectors.
 
-      safe::mail_raw_t::event_t<bool> idr_events;
-      safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;
+      safe::mail_raw_t::event_t<bool> idr_events;  ///< Event requesting an instantaneous decoder refresh frame.
+      safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;  ///< Event carrying the reference-frame range to invalidate.
 
-      std::unique_ptr<platf::deinit_t> qos;
+      std::unique_ptr<platf::deinit_t> qos;  ///< Lifetime guard for video-socket QoS configuration.
     } video;  ///< Video worker thread state for the active stream.
 
     struct {
-      crypto::cipher::cbc_t cipher;
-      std::string ping_payload;
+      crypto::cipher::cbc_t cipher;  ///< AES-CBC cipher used for audio-packet encryption.
+      std::string ping_payload;  ///< Payload expected from audio-channel ping packets.
 
-      std::uint16_t sequenceNumber;
+      std::uint16_t sequenceNumber;  ///< Next RTP sequence number for an audio packet.
       // avRiKeyId == util::endian::big(First (sizeof(avRiKeyId)) bytes of launch_session->iv)
-      std::uint32_t avRiKeyId;
-      std::uint32_t timestamp;
-      udp::endpoint peer;
-      std::mutex peer_mutex;
-      std::unique_ptr<microphone::receiver_t> microphone;
+      std::uint32_t avRiKeyId;  ///< Base audio encryption key identifier derived from the launch-session IV.
+      std::uint32_t timestamp;  ///< RTP timestamp for the next audio packet.
+      udp::endpoint peer;  ///< Client UDP endpoint for the audio channel.
+      std::mutex peer_mutex;  ///< Synchronizes microphone worker access to the client endpoint.
+      std::unique_ptr<microphone::receiver_t> microphone;  ///< Optional microphone uplink receiver.
 
-      util::buffer_t<char> shards;
-      util::buffer_t<uint8_t *> shards_p;
+      util::buffer_t<char> shards;  ///< Backing storage for audio data and parity shards.
+      util::buffer_t<uint8_t *> shards_p;  ///< Pointer table passed to the audio Reed-Solomon encoder.
 
-      audio_fec_packet_t fec_packet;
-      std::unique_ptr<platf::deinit_t> qos;
+      audio_fec_packet_t fec_packet;  ///< Reusable packet header for audio forward-error-correction shards.
+      std::unique_ptr<platf::deinit_t> qos;  ///< Lifetime guard for audio-socket QoS configuration.
     } audio;  ///< Audio capture configuration for the stream..
 
     struct {
-      crypto::cipher::gcm_t cipher;
-      crypto::aes_t legacy_input_enc_iv;  // Only used when the client doesn't support full control stream encryption
-      crypto::aes_t incoming_iv;
-      crypto::aes_t outgoing_iv;
+      crypto::cipher::gcm_t cipher;  ///< AES-GCM cipher for the encrypted control channel.
+      crypto::aes_t legacy_input_enc_iv;  ///< Input IV used when full control-stream encryption is unavailable.
+      crypto::aes_t incoming_iv;  ///< Initialization vector for incoming control messages.
+      crypto::aes_t outgoing_iv;  ///< Initialization vector for outgoing control messages.
 
-      std::uint32_t connect_data;  // Used for new clients with ML_FF_SESSION_ID_V1
-      std::string expected_peer_address;  // Only used for legacy clients without ML_FF_SESSION_ID_V1
+      std::uint32_t connect_data;  ///< Session identifier used by clients supporting `ML_FF_SESSION_ID_V1`.
+      std::string expected_peer_address;  ///< Expected address for legacy clients without `ML_FF_SESSION_ID_V1`.
 
-      net::peer_t peer;
-      std::uint32_t seq;
+      net::peer_t peer;  ///< Connected ENet peer for the control channel.
+      std::uint32_t seq;  ///< Sequence number for the next encrypted control message.
 
-      platf::feedback_queue_t feedback_queue;
-      safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;
+      platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
+      safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
       bool native_cursor_visible {};
       bool native_cursor_sent {};
       std::uint32_t native_cursor_shape_id {};
@@ -708,6 +721,7 @@ namespace stream {
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
+    std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
 
     safe::mail_raw_t::event_t<bool> shutdown_event;  ///< Event raised when the stream should shut down.
     safe::signal_t controlEnd;  ///< Signal raised when the control channel exits.
@@ -825,6 +839,29 @@ namespace stream {
 
   static auto broadcast = safe::make_shared<broadcast_ctx_t>(start_broadcast, end_broadcast);
 
+  /**
+   * @brief Parse a control message from an ENet packet.
+   *
+   * @param packet ENet packet containing the control message type and payload.
+   * @return The message type and payload view, or `std::nullopt` when the packet lacks a complete type.
+   */
+  std::optional<std::pair<std::uint16_t, std::string_view>> parse_control_packet(const ENetPacket &packet) {
+    if (packet.data == nullptr || packet.dataLength < sizeof(std::uint16_t)) {
+      return std::nullopt;
+    }
+
+    std::uint16_t type;
+    std::memcpy(&type, packet.data, sizeof(type));
+
+    return std::pair {
+      type,
+      std::string_view {
+        reinterpret_cast<const char *>(packet.data) + sizeof(type),
+        packet.dataLength - sizeof(type),
+      },
+    };
+  }
+
   session_t *control_server_t::get_session(const net::peer_t peer, uint32_t connect_data) {
     {
       // Fast path - look up existing session by peer
@@ -935,11 +972,10 @@ namespace stream {
         case ENET_EVENT_TYPE_RECEIVE:
           {
             net::packet_t packet {event.packet};
-
-            auto type = *(std::uint16_t *) packet->data;
-            std::string_view payload {(char *) packet->data + sizeof(type), packet->dataLength - sizeof(type)};
-
-            call(type, session, payload, false);
+            auto message = parse_control_packet(*packet);
+            if (message) {
+              call(message->first, session, message->second, false);
+            }
           }
           break;
         case ENET_EVENT_TYPE_CONNECT:
@@ -1195,9 +1231,7 @@ namespace stream {
   }
 
   int send_clipboard_message(session_t *session, std::uint8_t op, std::uint8_t mime_type, std::uint8_t flags, std::uint32_t sequence, std::uint64_t origin_id, std::uint64_t item_id, std::uint32_t total_length, std::uint32_t chunk_offset, const std::uint8_t *data, std::uint32_t data_length) {
-    if (!session->control.peer ||
-        data_length > LI_CLIPBOARD_MAX_CHUNK_BYTES ||
-        (data_length != 0 && data == nullptr)) {
+    if (!session->control.peer || data_length > LI_CLIPBOARD_MAX_CHUNK_BYTES || (data_length != 0 && data == nullptr)) {
       return -1;
     }
 
@@ -1335,9 +1369,10 @@ namespace stream {
       }
       content.file_transfer_id.assign(offer.id, offer.idLength);
       if (!clipboard_file_store::resolve_remote_offer(
-            content.file_transfer_id,
-            origin_id
-          ).ok) {
+             content.file_transfer_id,
+             origin_id
+          )
+             .ok) {
         return clipboard_apply_result_e::source_unavailable;
       }
       return platf::set_clipboard_content(content) ?
@@ -1353,24 +1388,17 @@ namespace stream {
         return clipboard_apply_result_e::unsupported;
       }
       auto blob = clipboard_blob_store::get(reference.id);
-      if (!blob.found ||
-          blob.origin_id != origin_id ||
-          blob.bytes.size() != reference.size ||
-          !std::equal(blob.sha256.begin(), blob.sha256.end(), reference.sha256) ||
-          ((reference.targetMimeType == LI_CLIPBOARD_MIME_TEXT_UTF8 && blob.mime != "text/plain") ||
-           (reference.targetMimeType == LI_CLIPBOARD_MIME_PNG && blob.mime != "image/png"))) {
+      if (!blob.found || blob.origin_id != origin_id || blob.bytes.size() != reference.size || !std::equal(blob.sha256.begin(), blob.sha256.end(), reference.sha256) || ((reference.targetMimeType == LI_CLIPBOARD_MIME_TEXT_UTF8 && blob.mime != "text/plain") || (reference.targetMimeType == LI_CLIPBOARD_MIME_PNG && blob.mime != "image/png"))) {
         return blob.found ?
                  clipboard_apply_result_e::invalid_data :
                  clipboard_apply_result_e::source_unavailable;
       }
       content.mime_type = reference.targetMimeType;
       content.data = std::move(blob.bytes);
-      if (content.mime_type == LI_CLIPBOARD_MIME_TEXT_UTF8 &&
-          !LiIsValidUtf8ClipboardText(content.data.data(), content.data.size())) {
+      if (content.mime_type == LI_CLIPBOARD_MIME_TEXT_UTF8 && !LiIsValidUtf8ClipboardText(content.data.data(), content.data.size())) {
         return clipboard_apply_result_e::invalid_data;
       }
-      if (content.mime_type == LI_CLIPBOARD_MIME_PNG &&
-          !LiIsValidClipboardPngHeader(content.data.data(), content.data.size())) {
+      if (content.mime_type == LI_CLIPBOARD_MIME_PNG && !LiIsValidClipboardPngHeader(content.data.data(), content.data.size())) {
         return clipboard_apply_result_e::invalid_data;
       }
     } else {
@@ -1387,17 +1415,12 @@ namespace stream {
     std::uint8_t wire_mime,
     std::uint64_t authorized_origin_id
   ) {
-    if (wire_mime != LI_CLIPBOARD_MIME_FILE_OFFER ||
-        authorized_origin_id == 0) {
+    if (wire_mime != LI_CLIPBOARD_MIME_FILE_OFFER || authorized_origin_id == 0) {
       return;
     }
 
     LI_CLIPBOARD_FILE_OFFER offer {};
-    if (LiDecodeClipboardFileOffer(
-          wire_data.data(),
-          wire_data.size(),
-          &offer
-        )) {
+    if (LiDecodeClipboardFileOffer(wire_data.data(), wire_data.size(), &offer)) {
       clipboard_file_store::release_local_source(
         std::string {offer.id, offer.idLength},
         authorized_origin_id
@@ -1406,23 +1429,14 @@ namespace stream {
   }
 
   int announce_clipboard_content(session_t *session, platf::clipboard_content_t content) {
-    if (content.origin_id == 0 ||
-        content.item_id == 0 ||
-        (content.data.empty() &&
-         content.paths.empty() &&
-         content.mime_type != LI_CLIPBOARD_MIME_TEXT_UTF8)) {
+    if (content.origin_id == 0 || content.item_id == 0 || (content.data.empty() && content.paths.empty() && content.mime_type != LI_CLIPBOARD_MIME_TEXT_UTF8)) {
       return -1;
     }
 
     std::uint8_t wire_mime = content.mime_type;
     std::vector<std::uint8_t> wire_data = std::move(content.data);
     if (content.mime_type == LI_CLIPBOARD_MIME_FILE_OFFER) {
-      if (content.paths.empty() ||
-          (session->control.clipboard_client_capabilities &
-           (LI_CLIPBOARD_CAP_FILES |
-             LI_CLIPBOARD_CAP_FILE_STREAMS)) !=
-            (LI_CLIPBOARD_CAP_FILES |
-             LI_CLIPBOARD_CAP_FILE_STREAMS)) {
+      if (content.paths.empty() || (session->control.clipboard_client_capabilities & (LI_CLIPBOARD_CAP_FILES | LI_CLIPBOARD_CAP_FILE_STREAMS)) != (LI_CLIPBOARD_CAP_FILES | LI_CLIPBOARD_CAP_FILE_STREAMS)) {
         return -1;
       }
 
@@ -1431,9 +1445,7 @@ namespace stream {
         session->control.clipboard_client_origin_id,
         std::to_string(content.origin_id) + ':' + std::to_string(content.item_id)
       );
-      if (!stored.ok ||
-          stored.id.empty() ||
-          stored.id.size() > LI_CLIPBOARD_FILE_OFFER_ID_MAX_BYTES) {
+      if (!stored.ok || stored.id.empty() || stored.id.size() > LI_CLIPBOARD_FILE_OFFER_ID_MAX_BYTES) {
         BOOST_LOG(warning)
           << "Failed to register clipboard file offer for client: "
           << (stored.error.empty() ? "invalid_offer_id" : stored.error);
@@ -1464,8 +1476,7 @@ namespace stream {
     }
 
     if (wire_data.size() > inline_limit) {
-      if ((session->control.clipboard_client_capabilities & LI_CLIPBOARD_CAP_BLOB) == 0 ||
-          wire_data.size() > clipboard_blob_store::max_blob_bytes) {
+      if ((session->control.clipboard_client_capabilities & LI_CLIPBOARD_CAP_BLOB) == 0 || wire_data.size() > clipboard_blob_store::max_blob_bytes) {
         return -1;
       }
 
@@ -1539,12 +1550,7 @@ namespace stream {
 
   void handle_clipboard_message(session_t *session, const std::string_view &payload) {
     LI_CLIPBOARD_HEADER header;
-    if (!LiDecodeClipboardHeader(
-          reinterpret_cast<const std::uint8_t *>(payload.data()),
-          payload.size(),
-          &header
-        ) ||
-        !LiIsValidClipboardMessage(&header, payload.size())) {
+    if (!LiDecodeClipboardHeader(reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size(), &header) || !LiIsValidClipboardMessage(&header, payload.size())) {
       return;
     }
 
@@ -1565,17 +1571,7 @@ namespace stream {
         break;
 
       case LI_CLIPBOARD_OP_ANNOUNCE:
-        if (!session->control.clipboard_negotiated ||
-            !session->control.clipboard_client_can_send ||
-            (clipboard_host_capabilities() & LI_CLIPBOARD_CAP_CAN_RECEIVE) == 0 ||
-            header.originId != session->control.clipboard_client_origin_id ||
-            header.itemId == 0 ||
-            size_limit == 0 ||
-            header.totalLength > size_limit ||
-            header.chunkOffset != 0 ||
-            header.chunkLength != 0 ||
-            !LiIsClipboardMimeSupported(header.mimeType, session->control.clipboard_client_capabilities) ||
-            !LiIsClipboardMimeSupported(header.mimeType, clipboard_host_capabilities())) {
+        if (!session->control.clipboard_negotiated || !session->control.clipboard_client_can_send || (clipboard_host_capabilities() & LI_CLIPBOARD_CAP_CAN_RECEIVE) == 0 || header.originId != session->control.clipboard_client_origin_id || header.itemId == 0 || size_limit == 0 || header.totalLength > size_limit || header.chunkOffset != 0 || header.chunkLength != 0 || !LiIsClipboardMimeSupported(header.mimeType, session->control.clipboard_client_capabilities) || !LiIsClipboardMimeSupported(header.mimeType, clipboard_host_capabilities())) {
           send_clipboard_nack(session, header, LI_CLIPBOARD_NACK_UNSUPPORTED);
           return;
         }
@@ -1588,12 +1584,7 @@ namespace stream {
         break;
 
       case LI_CLIPBOARD_OP_REQUEST:
-        if (header.originId == 0 ||
-            header.itemId == 0 ||
-            header.originId != session->control.clipboard_local_origin_id ||
-            header.itemId != session->control.clipboard_local_item_id ||
-            header.mimeType != session->control.clipboard_local_mime_type ||
-            header.totalLength != session->control.clipboard_local_data.size()) {
+        if (header.originId == 0 || header.itemId == 0 || header.originId != session->control.clipboard_local_origin_id || header.itemId != session->control.clipboard_local_item_id || header.mimeType != session->control.clipboard_local_mime_type || header.totalLength != session->control.clipboard_local_data.size()) {
           send_clipboard_nack(session, header, LI_CLIPBOARD_NACK_SOURCE_UNAVAILABLE);
         } else if (send_clipboard_data(session, header.sequence, header.mimeType, header.originId, header.itemId, session->control.clipboard_local_data)) {
           send_clipboard_nack(session, header, LI_CLIPBOARD_NACK_TEMPORARY);
@@ -1601,12 +1592,7 @@ namespace stream {
         break;
 
       case LI_CLIPBOARD_OP_DATA:
-        if (!session->control.clipboard_negotiated ||
-            header.originId != session->control.clipboard_requested_origin_id ||
-            header.itemId != session->control.clipboard_requested_item_id ||
-            header.mimeType != session->control.clipboard_requested_mime_type ||
-            size_limit == 0 ||
-            header.totalLength > size_limit) {
+        if (!session->control.clipboard_negotiated || header.originId != session->control.clipboard_requested_origin_id || header.itemId != session->control.clipboard_requested_item_id || header.mimeType != session->control.clipboard_requested_mime_type || size_limit == 0 || header.totalLength > size_limit) {
           reset_clipboard_reassembly(session);
           send_clipboard_nack(session, header, LI_CLIPBOARD_NACK_INVALID_DATA);
           return;
@@ -1628,12 +1614,7 @@ namespace stream {
           }
         }
 
-        if (session->control.clipboard_recv_sequence != header.sequence ||
-            session->control.clipboard_recv_origin_id != header.originId ||
-            session->control.clipboard_recv_item_id != header.itemId ||
-            session->control.clipboard_recv_mime_type != header.mimeType ||
-            session->control.clipboard_recv_total_length != header.totalLength ||
-            session->control.clipboard_recv_offset != header.chunkOffset) {
+        if (session->control.clipboard_recv_sequence != header.sequence || session->control.clipboard_recv_origin_id != header.originId || session->control.clipboard_recv_item_id != header.itemId || session->control.clipboard_recv_mime_type != header.mimeType || session->control.clipboard_recv_total_length != header.totalLength || session->control.clipboard_recv_offset != header.chunkOffset) {
           reset_clipboard_reassembly(session);
           send_clipboard_nack(session, header, LI_CLIPBOARD_NACK_INVALID_DATA);
           return;
@@ -1668,8 +1649,7 @@ namespace stream {
         break;
 
       case LI_CLIPBOARD_OP_RELEASE:
-        if (header.originId == session->control.clipboard_requested_origin_id &&
-            header.itemId == session->control.clipboard_requested_item_id) {
+        if (header.originId == session->control.clipboard_requested_origin_id && header.itemId == session->control.clipboard_requested_item_id) {
           reset_clipboard_reassembly(session);
           session->control.clipboard_requested_origin_id = 0;
           session->control.clipboard_requested_item_id = 0;
@@ -1688,8 +1668,7 @@ namespace stream {
   }
 
   void poll_clipboard(session_t *session) {
-    if (!session->control.clipboard_negotiated ||
-        !session->control.clipboard_client_can_receive) {
+    if (!session->control.clipboard_negotiated || !session->control.clipboard_client_can_receive) {
       return;
     }
 
@@ -1716,12 +1695,28 @@ namespace stream {
   }
 
   /**
+   * @brief Check whether negotiated extensions permit this feedback wire format.
+   * @param config Negotiated configuration for the receiving session.
+   * @param type Controller feedback message type.
+   * @return True when the message cannot be mistaken for another negotiated extension.
+   */
+  bool supports_feedback_message(const config_t &config, platf::gamepad_feedback_e type) {
+    // Native cursor clients already use 0x5504, which upstream subsequently
+    // assigned to player LEDs. Preserve the existing cursor wire contract.
+    return type != platf::gamepad_feedback_e::set_player_leds || !config.nativeCursor;
+  }
+
+  /**
    * @brief Pass gamepad feedback data back to the client.
    * @param session The session object.
    * @param msg The message to pass.
    * @return 0 on success.
    */
   int send_feedback_msg(session_t *session, platf::gamepad_feedback_msg_t &msg) {
+    if (!supports_feedback_message(session->config, msg.type)) {
+      return 0;
+    }
+
     if (!session->control.peer) {
       BOOST_LOG(warning) << "Couldn't send gamepad feedback data, still waiting for PING from Moonlight"sv;
       // Still waiting for PING from Moonlight
@@ -1791,6 +1786,22 @@ namespace stream {
       plaintext.b = data.b;
 
       BOOST_LOG(verbose) << "RGB: "sv << msg.id << " :: "sv << util::hex(data.r).to_string_view() << util::hex(data.g).to_string_view() << util::hex(data.b).to_string_view();
+      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+        encrypted_payload;
+
+      payload = encode_control(session, util::view(plaintext), encrypted_payload);
+    } else if (msg.type == platf::gamepad_feedback_e::set_player_leds) {
+      control_set_player_leds_t plaintext;
+      plaintext.header.type = packetTypes[IDX_SET_PLAYER_LEDS];
+      plaintext.header.payloadLength = sizeof(plaintext) - sizeof(control_header_v2);
+
+      auto &data = msg.data.player_leds;
+
+      plaintext.id = util::endian::little(msg.id);
+      plaintext.solid = data.solid;
+      plaintext.flashing = data.flashing;
+
+      BOOST_LOG(verbose) << "Player LEDs: "sv << msg.id << " :: solid "sv << util::hex(data.solid).to_string_view() << " :: flashing "sv << util::hex(data.flashing).to_string_view();
       std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
         encrypted_payload;
 
@@ -2759,8 +2770,8 @@ namespace stream {
     // but we can simply replace it with the matrix generated by OpenFEC which
     // works correctly. This is possible because the data and FEC shard count is
     // constant and known in advance.
-    const unsigned char parity[] = {0x77, 0x40, 0x38, 0x0e, 0xc7, 0xa7, 0x0d, 0x6c};
-    memcpy(rs.get()->p, parity, sizeof(parity));
+    constexpr std::array<unsigned char, 8> parity {0x77, 0x40, 0x38, 0x0e, 0xc7, 0xa7, 0x0d, 0x6c};
+    memcpy(rs.get()->p, parity.data(), parity.size());
 
     audio_packet.rtp.header = 0x80;
     audio_packet.rtp.packetType = 97;
@@ -2860,7 +2871,7 @@ namespace stream {
    * @brief Bind the GameStream UDP and control sockets used for a streaming session.
    */
   int start_broadcast(broadcast_ctx_t &ctx) {
-    auto address_family = net::af_from_enum_string(config::sunshine.address_family);
+    auto address_family = net::get_effective_address_family(net::af_from_enum_string(config::sunshine.address_family));
     auto protocol = address_family == net::IPV4 ? udp::v4() : udp::v6();
     auto control_port = net::map_port(CONTROL_PORT);
     auto video_port = net::map_port(VIDEO_STREAM_PORT);
@@ -3171,6 +3182,7 @@ namespace stream {
         } else {
           // We have no app running and also no clients anymore.
           revert_display_config = true;
+          input::terminate_gamepads();
         }
 
         if (revert_display_config) {
@@ -3187,7 +3199,7 @@ namespace stream {
      * @brief Start the audio, video, and control workers for a streaming session.
      */
     int start(session_t &session, const std::string &addr_string) {
-      session.input = input::alloc(session.mail);
+      session.input = input::alloc(session.mail, session.input_session_id);
 
       session.broadcast_ref = broadcast.ref();
       if (!session.broadcast_ref) {
@@ -3239,6 +3251,7 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
       session->client_cert = launch_session.client_cert;
+      session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
 
       session->config = config;
 
@@ -3296,9 +3309,7 @@ namespace stream {
       session->audio.sequenceNumber = 0;
       session->audio.timestamp = 0;
 
-      if ((config.mlFeatureFlags & ML_FF_MICROPHONE_UPLINK) != 0 &&
-          config::audio.microphone_uplink &&
-          platf::microphone_sink_supported(config::audio.microphone_sink)) {
+      if ((config.mlFeatureFlags & ML_FF_MICROPHONE_UPLINK) != 0 && config::audio.microphone_uplink && platf::microphone_sink_supported(config::audio.microphone_sink)) {
         session->audio.microphone = std::make_unique<microphone::receiver_t>(
           launch_session.gcm_key,
           launch_session.iv,
