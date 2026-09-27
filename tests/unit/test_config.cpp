@@ -128,3 +128,19 @@ TEST_F(ConfigPersistenceTest, SelectsAllDriversOnlyForLicensedUsersWithoutAPrefe
 TEST(VideoConfigDefaultsTest, WgcSecureDesktopFallbackIsEnabled) {
   EXPECT_TRUE(config::video.wgc_secure_desktop_fallback);
 }
+
+TEST(InputConfigDefaultsTest, NativeInputFeaturesAreEnabled) {
+  EXPECT_TRUE(config::input.keyboard);
+  EXPECT_TRUE(config::input.mouse);
+  EXPECT_TRUE(config::input.controller);
+  EXPECT_TRUE(config::input.always_send_scancodes);
+  EXPECT_TRUE(config::input.high_resolution_scrolling);
+  EXPECT_TRUE(config::input.native_pen_touch);
+  EXPECT_TRUE(config::input.native_touchpad_optimization);
+  EXPECT_TRUE(config::input.native_cursor);
+}
+
+TEST(InputConfigDefaultsTest, RightAltRemappingIsOptIn) {
+  EXPECT_FALSE(config::input.key_rightalt_to_key_win);
+  EXPECT_EQ(config::input.keybindings.count(0xA5), 0u);
+}

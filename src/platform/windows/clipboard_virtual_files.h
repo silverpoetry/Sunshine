@@ -6,6 +6,12 @@
 #include <vector>
 
 namespace platf::windows {
+  enum class file_clipboard_result {
+    files,
+    no_files,
+    unavailable,
+  };
+
 #ifdef SUNSHINE_CLIPBOARD_HELPER
   bool request_virtual_file_manifest_from_service(
     std::vector<std::uint8_t> &manifest
@@ -19,6 +25,8 @@ namespace platf::windows {
   );
 #endif
 
-  bool get_file_clipboard_paths(std::vector<std::filesystem::path> &paths);
+  file_clipboard_result get_file_clipboard_paths(
+    std::vector<std::filesystem::path> &paths
+  );
   bool set_virtual_file_clipboard(const std::string &transfer_id, std::uint64_t origin_id, std::uint64_t item_id);
 }

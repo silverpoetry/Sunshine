@@ -29,6 +29,7 @@ extern "C" {
 // local includes
 #include "clipboard_blob_store.h"
 #include "clipboard_file_store.h"
+#include "clipboard_monitor.h"
 #include "config.h"
 #include "display_device.h"
 #include "globals.h"
@@ -1676,14 +1677,33 @@ namespace stream {
     if (sequence == 0 || sequence == session->control.clipboard_last_sequence) {
       return;
     }
-    session->control.clipboard_last_sequence = sequence;
 
     const auto allowed_capabilities = session->control.clipboard_client_capabilities &
                                       clipboard_host_capabilities();
-    platf::clipboard_content_t content;
-    if (!platf::get_clipboard_content(allowed_capabilities, content)) {
+    if (allowed_capabilities == 0) {
+      session->control.clipboard_last_sequence = sequence;
       return;
     }
+
+    static clipboard::monitor_t monitor {
+      [](std::uint8_t capabilities, platf::clipboard_content_t &content) {
+        return platf::get_clipboard_content(capabilities, content);
+      },
+    };
+    auto snapshot = monitor.poll(sequence, allowed_capabilities);
+    if (!snapshot) {
+      return;
+    }
+
+    // A failed read is final for this native sequence. Retrying an external
+    // clipboard provider on every control-loop iteration can create an
+    // unbounded queue without producing a different result.
+    session->control.clipboard_last_sequence = sequence;
+    if (!snapshot->has_content) {
+      return;
+    }
+
+    auto content = snapshot->content;
     if (content.origin_id == 0 || content.item_id == 0) {
       content.origin_id = clipboard_host_origin_id();
       content.item_id = clipboard_host_item_id.fetch_add(1);
@@ -1878,12 +1898,9 @@ namespace stream {
       return 0;
     }
 
-    constexpr std::uint8_t CURSOR_FLAG_VISIBLE = 0x01;
-    constexpr std::uint8_t CURSOR_FLAG_SHAPE = 0x02;
-    constexpr std::uint8_t CURSOR_FORMAT_BGRA = 0x01;
-
     const bool shape_changed = cursor_probe.visible &&
                                (!session->control.native_cursor_sent ||
+                                session->control.native_cursor_shape_id != cursor_probe.shape_id ||
                                 session->control.native_cursor_handle_id != cursor_probe.handle_id ||
                                 session->control.native_cursor_width != cursor_probe.width ||
                                 session->control.native_cursor_height != cursor_probe.height ||
@@ -1900,8 +1917,12 @@ namespace stream {
     }
 
     platf::cursor_info_t cursor = cursor_probe;
+    if (session->config.nativeCursorVersion < LI_NATIVE_CURSOR_VERSION_MONOCHROME) {
+      cursor.format = platf::cursor_format_e::bgra;
+    }
+
     if (shape_changed) {
-      auto cursor_shape = platf::capture_native_cursor_shape(cursor_probe);
+      auto cursor_shape = platf::capture_native_cursor_shape(cursor);
       if (!cursor_shape) {
         return -1;
       }
@@ -1910,7 +1931,7 @@ namespace stream {
     }
 
     constexpr std::uint32_t cursor_scale_payload_size = sizeof(std::uint32_t) * 2;
-    const std::uint32_t image_size = shape_changed ? static_cast<std::uint32_t>(cursor.bgra.size()) : 0;
+    const std::uint32_t image_size = shape_changed ? static_cast<std::uint32_t>(cursor.image_data.size()) : 0;
     if (image_size > std::numeric_limits<std::uint16_t>::max() - sizeof(control_native_cursor_t) - cursor_scale_payload_size) {
       BOOST_LOG(debug) << "Skipping oversized native cursor image ["sv << image_size << " bytes]"sv;
       return -1;
@@ -1920,8 +1941,9 @@ namespace stream {
     auto packet = (control_native_cursor_t *) plaintext.data();
     packet->header.type = packetTypes[IDX_NATIVE_CURSOR];
     packet->header.payloadLength = static_cast<std::uint16_t>(plaintext.size() - sizeof(control_header_v2));
-    packet->flags = (cursor.visible ? CURSOR_FLAG_VISIBLE : 0) | (shape_changed ? CURSOR_FLAG_SHAPE : 0);
-    packet->format = CURSOR_FORMAT_BGRA;
+    packet->flags = (cursor.visible ? LI_NATIVE_CURSOR_FLAG_VISIBLE : 0) |
+                    (shape_changed ? LI_NATIVE_CURSOR_FLAG_SHAPE : 0);
+    packet->format = static_cast<std::uint8_t>(cursor.format);
     packet->reserved = 0;
     packet->x = static_cast<std::uint32_t>(cursor.x);
     packet->y = static_cast<std::uint32_t>(cursor.y);
@@ -1933,7 +1955,7 @@ namespace stream {
     packet->imageSize = image_size;
 
     if (image_size) {
-      std::copy(cursor.bgra.begin(), cursor.bgra.end(), (std::uint8_t *) (packet + 1));
+      std::copy(cursor.image_data.begin(), cursor.image_data.end(), (std::uint8_t *) (packet + 1));
     }
     auto cursor_scale = (std::uint8_t *) (packet + 1) + image_size;
     write_le32(cursor_scale, session->control.native_cursor_scale_x);

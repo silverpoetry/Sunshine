@@ -51,7 +51,8 @@ namespace stream {
     uint32_t encryptionFlagsEnabled;  ///< Bitmask of GameStream encryption features enabled for the session.
 
     std::optional<int> gcmap;  ///< Optional game-controller mapping override from the launch request.
-    bool nativeCursor;  ///< Send cursor state separately from encoded video.
+    bool nativeCursor {};  ///< Send cursor state separately from encoded video.
+    int nativeCursorVersion {};  ///< Native cursor protocol version negotiated with the client.
   };
 
   namespace session {

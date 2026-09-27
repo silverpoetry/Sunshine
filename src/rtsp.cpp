@@ -10,6 +10,7 @@ extern "C" {
 }
 
 // standard includes
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <format>
@@ -1161,9 +1162,18 @@ namespace rtsp_stream {
       config.audioQosType = (int) util::from_view(args.at("x-nv-aqos.qosTrafficType"sv));
       config.videoQosType = (int) util::from_view(args.at("x-nv-vqos[0].qosTrafficType"sv));
       config.encryptionFlagsEnabled = (uint32_t) util::from_view(args.at("x-ss-general.encryptionEnabled"sv));
+      config.nativeCursorVersion = std::clamp(
+        static_cast<int>(util::from_view(args.at("x-ss-general.nativeCursor"sv))),
+        0,
+        LI_NATIVE_CURSOR_VERSION_MONOCHROME
+      );
       config.nativeCursor = config::input.native_cursor &&
                             platf::native_cursor_supported() &&
-                            util::from_view(args.at("x-ss-general.nativeCursor"sv)) != 0;
+                            config.nativeCursorVersion != 0;
+      BOOST_LOG(info) << "Native cursor negotiation: requested=v"sv << args.at("x-ss-general.nativeCursor"sv)
+                      << ", negotiated=v"sv << config.nativeCursorVersion
+                      << ", configured="sv << config::input.native_cursor
+                      << ", enabled="sv << config.nativeCursor;
 
       // Legacy clients use nvFeatureFlags to indicate support for audio encryption
       if (util::from_view(args.at("x-nv-general.featureFlags"sv)) & 0x20) {

@@ -3,6 +3,7 @@
  * @brief Miscellaneous definitions for Windows.
  */
 // standard includes
+#include <array>
 #include <csignal>
 #include <cstring>
 #include <filesystem>
@@ -50,6 +51,7 @@
 
 // local includes
 #include "clipboard_virtual_files.h"
+#include "cursor_image.h"
 #include "misc.h"
 #include "nvprefs/nvprefs_interface.h"
 #include "src/entry_handler.h"
@@ -144,13 +146,42 @@ namespace platf {
       (static_cast<DWORD>('G') << 8) |
       static_cast<DWORD>('B');
 
-    std::uint32_t fnv1a32(std::string_view bytes) {
-      std::uint32_t hash = 2166136261u;
+    void fnv1a32_append(std::uint32_t &hash, std::string_view bytes) {
       for (unsigned char byte : bytes) {
         hash ^= byte;
         hash *= 16777619u;
       }
-      return hash;
+    }
+
+    bool hash_bitmap(std::uint32_t &hash, HBITMAP bitmap) {
+      if (!bitmap) {
+        return true;
+      }
+
+      BITMAP bm {};
+      if (GetObjectW(bitmap, sizeof(bm), &bm) != sizeof(bm)) {
+        return false;
+      }
+
+      const auto height = static_cast<std::size_t>(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight);
+      const auto byte_count = static_cast<std::size_t>(bm.bmWidthBytes) * height;
+      std::vector<std::uint8_t> pixels(byte_count);
+      if (byte_count != 0 && GetBitmapBits(bitmap, static_cast<LONG>(byte_count), pixels.data()) != static_cast<LONG>(byte_count)) {
+        return false;
+      }
+
+      const std::array metadata {
+        static_cast<std::int64_t>(bm.bmWidth),
+        static_cast<std::int64_t>(bm.bmHeight),
+        static_cast<std::int64_t>(bm.bmWidthBytes),
+        static_cast<std::int64_t>(bm.bmPlanes),
+        static_cast<std::int64_t>(bm.bmBitsPixel),
+      };
+      fnv1a32_append(hash, {reinterpret_cast<const char *>(metadata.data()), sizeof(metadata)});
+      if (!pixels.empty()) {
+        fnv1a32_append(hash, {reinterpret_cast<const char *>(pixels.data()), pixels.size()});
+      }
+      return true;
     }
 
     int bitmap_width(HBITMAP bitmap) {
@@ -243,6 +274,23 @@ namespace platf {
     result.height = static_cast<std::uint16_t>(height);
     result.hotspot_x = static_cast<std::uint16_t>(icon_info.xHotspot);
     result.hotspot_y = static_cast<std::uint16_t>(icon_info.yHotspot);
+    result.format = icon_info.hbmColor ? cursor_format_e::bgra : cursor_format_e::monochrome;
+
+    std::uint32_t shape_hash = 2166136261u;
+    if (hash_bitmap(shape_hash, icon_info.hbmColor) && hash_bitmap(shape_hash, icon_info.hbmMask)) {
+      const std::array metadata {
+        static_cast<std::uint32_t>(result.format),
+        static_cast<std::uint32_t>(result.width),
+        static_cast<std::uint32_t>(result.height),
+        static_cast<std::uint32_t>(result.hotspot_x),
+        static_cast<std::uint32_t>(result.hotspot_y),
+      };
+      fnv1a32_append(shape_hash, {reinterpret_cast<const char *>(metadata.data()), sizeof(metadata)});
+      result.shape_id = shape_hash ? shape_hash : 1;
+    } else {
+      const auto fallback_id = static_cast<std::uint32_t>(result.handle_id);
+      result.shape_id = fallback_id ? fallback_id : 1;
+    }
 
     return result;
   }
@@ -257,7 +305,7 @@ namespace platf {
     const auto height = static_cast<int>(cursor.height);
 
     cursor_info_t result = cursor;
-    result.bgra.resize(static_cast<std::size_t>(width) * height * 4);
+    const auto image_size = static_cast<std::size_t>(width) * height * 4;
 
     BITMAPINFO bmi {};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -266,20 +314,6 @@ namespace platf {
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
-
-    void *pixels = nullptr;
-    auto dib = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &pixels, nullptr, 0);
-    if (!dib || !pixels) {
-      BOOST_LOG(debug) << "CreateDIBSection() failed: "sv << GetLastError();
-      if (dib) {
-        DeleteObject(dib);
-      }
-      return std::nullopt;
-    }
-
-    auto dib_cleanup = util::fail_guard([&]() {
-      DeleteObject(dib);
-    });
 
     HDC screen_dc = GetDC(nullptr);
     HDC mem_dc = CreateCompatibleDC(screen_dc);
@@ -293,31 +327,60 @@ namespace platf {
       DeleteDC(mem_dc);
     });
 
-    auto old_bitmap = SelectObject(mem_dc, dib);
-    RECT rect {
-      .left = 0,
-      .top = 0,
-      .right = width,
-      .bottom = height,
-    };
-    FillRect(mem_dc, &rect, (HBRUSH) GetStockObject(BLACK_BRUSH));
+    const auto render_on_background = [&](std::uint32_t background, std::vector<std::uint8_t> &destination) {
+      void *pixels = nullptr;
+      auto dib = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &pixels, nullptr, 0);
+      if (!dib || !pixels) {
+        BOOST_LOG(debug) << "CreateDIBSection() failed: "sv << GetLastError();
+        if (dib) {
+          DeleteObject(dib);
+        }
+        return false;
+      }
 
-    if (!DrawIconEx(mem_dc, 0, 0, cursor_handle, width, height, 0, nullptr, DI_NORMAL)) {
-      BOOST_LOG(debug) << "DrawIconEx() failed: "sv << GetLastError();
+      auto dib_cleanup = util::fail_guard([&]() {
+        DeleteObject(dib);
+      });
+
+      auto old_bitmap = SelectObject(mem_dc, dib);
+      if (!old_bitmap || old_bitmap == HGDI_ERROR) {
+        BOOST_LOG(debug) << "SelectObject() failed: "sv << GetLastError();
+        return false;
+      }
+
+      std::fill_n(static_cast<std::uint32_t *>(pixels), image_size / 4, background);
+      if (!DrawIconEx(mem_dc, 0, 0, cursor_handle, width, height, 0, nullptr, DI_NORMAL)) {
+        BOOST_LOG(debug) << "DrawIconEx() failed: "sv << GetLastError();
+        SelectObject(mem_dc, old_bitmap);
+        return false;
+      }
+
+      GdiFlush();
+      destination.resize(image_size);
+      std::memcpy(destination.data(), pixels, destination.size());
       SelectObject(mem_dc, old_bitmap);
+      return true;
+    };
+
+    std::vector<std::uint8_t> black_render;
+    std::vector<std::uint8_t> white_render;
+    if (!render_on_background(0xFF000000u, black_render) || !render_on_background(0xFFFFFFFFu, white_render)) {
       return std::nullopt;
     }
 
-    GdiFlush();
-    std::memcpy(result.bgra.data(), pixels, result.bgra.size());
-    SelectObject(mem_dc, old_bitmap);
-
-    auto hash = fnv1a32({(char *) result.bgra.data(), result.bgra.size()});
-    hash ^= result.width + 0x9e3779b9u + (hash << 6) + (hash >> 2);
-    hash ^= result.height + 0x9e3779b9u + (hash << 6) + (hash >> 2);
-    hash ^= result.hotspot_x + 0x9e3779b9u + (hash << 6) + (hash >> 2);
-    hash ^= result.hotspot_y + 0x9e3779b9u + (hash << 6) + (hash >> 2);
-    result.shape_id = hash ? hash : 1;
+    if (cursor.format == cursor_format_e::monochrome) {
+      result.image_data = windows::cursor_image::reconstruct_monochrome(
+        black_render,
+        white_render,
+        cursor.width,
+        cursor.height
+      );
+    } else {
+      result.image_data = windows::cursor_image::reconstruct_bgra(black_render, white_render);
+    }
+    if (result.image_data.empty()) {
+      return std::nullopt;
+    }
 
     return result;
   }
@@ -2416,10 +2479,15 @@ namespace platf {
   bool get_clipboard_content(std::uint8_t allowed_capabilities, clipboard_content_t &content) {
     content = {};
 
-    if ((allowed_capabilities & LI_CLIPBOARD_CAP_FILES) != 0 &&
-        windows::get_file_clipboard_paths(content.paths)) {
-      content.mime_type = LI_CLIPBOARD_MIME_FILE_OFFER;
-      return true;
+    if ((allowed_capabilities & LI_CLIPBOARD_CAP_FILES) != 0) {
+      const auto file_result = windows::get_file_clipboard_paths(content.paths);
+      if (file_result == windows::file_clipboard_result::files) {
+        content.mime_type = LI_CLIPBOARD_MIME_FILE_OFFER;
+        return true;
+      }
+      if (file_result == windows::file_clipboard_result::unavailable) {
+        return false;
+      }
     }
 
     if (!open_clipboard_with_retry()) {
@@ -2429,34 +2497,6 @@ namespace platf {
     auto close_clipboard = util::fail_guard([]() {
       CloseClipboard();
     });
-
-    if ((allowed_capabilities & LI_CLIPBOARD_CAP_FILES) != 0 &&
-        IsClipboardFormatAvailable(CF_HDROP)) {
-      const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
-      const UINT count = drop ? DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0) : 0;
-      if (count != 0 && count <= LI_CLIPBOARD_MAX_FILE_ENTRIES) {
-        content.paths.reserve(count);
-        for (UINT index = 0; index < count; index++) {
-          const UINT length = DragQueryFileW(drop, index, nullptr, 0);
-          if (length == 0) {
-            content.paths.clear();
-            break;
-          }
-          std::wstring path(length + 1, L'\0');
-          if (DragQueryFileW(drop, index, path.data(), length + 1) != length) {
-            content.paths.clear();
-            break;
-          }
-          path.resize(length);
-          content.paths.emplace_back(std::move(path));
-        }
-        if (content.paths.size() == count) {
-          content.mime_type = LI_CLIPBOARD_MIME_FILE_OFFER;
-          read_clipboard_identity(content);
-          return true;
-        }
-      }
-    }
 
     if ((allowed_capabilities & LI_CLIPBOARD_CAP_PNG) != 0 &&
         IsClipboardFormatAvailable(clipboard_png_format())) {

@@ -414,10 +414,16 @@ namespace platf {
   };  // namespace platform_caps
 
   /**
-   * @brief Native cursor state and optional BGRA shape data.
+   * @brief Native cursor image format carried by cursor_info_t.
    */
+  enum class cursor_format_e : std::uint8_t {
+    bgra = LI_NATIVE_CURSOR_FORMAT_BGRA,
+    monochrome = LI_NATIVE_CURSOR_FORMAT_MONOCHROME,
+  };
+
   struct cursor_info_t {
     bool visible {};
+    cursor_format_e format {cursor_format_e::bgra};
     std::uint32_t shape_id {};
     std::uintptr_t handle_id {};
     std::int32_t x {};
@@ -426,7 +432,7 @@ namespace platf {
     std::uint16_t height {};
     std::uint16_t hotspot_x {};
     std::uint16_t hotspot_y {};
-    std::vector<std::uint8_t> bgra;
+    std::vector<std::uint8_t> image_data;
   };
 
   bool native_cursor_supported();

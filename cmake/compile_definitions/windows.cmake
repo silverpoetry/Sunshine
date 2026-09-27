@@ -64,6 +64,8 @@ set_target_properties(sunshine_rc_object PROPERTIES
 
 set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/publish.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/cursor_image.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/cursor_image.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/clipboard_virtual_files.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/clipboard_virtual_files.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/clipboard_user_helper.cpp"

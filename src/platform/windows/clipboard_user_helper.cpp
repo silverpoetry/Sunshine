@@ -91,7 +91,7 @@ namespace platf::windows {
       return path;
     }
 
-    bool launch_helper_as_interactive_user(
+    bool launch_helper(
       std::wstring arguments,
       std::span<const HANDLE> inherited_handles,
       PROCESS_INFORMATION &process
@@ -100,27 +100,33 @@ namespace platf::windows {
         return false;
       }
 
-      const DWORD session_id = WTSGetActiveConsoleSessionId();
       HANDLE user_token {};
-      if (session_id == 0xFFFFFFFF ||
-          !WTSQueryUserToken(session_id, &user_token)) {
-        BOOST_LOG(warning) << "Failed to query the interactive user for clipboard helper: "
-                           << GetLastError();
-        return false;
-      }
-      auto token_guard = util::fail_guard([user_token]() {
-        CloseHandle(user_token);
-      });
-
       PVOID environment {};
-      if (!CreateEnvironmentBlock(&environment, user_token, FALSE)) {
-        BOOST_LOG(warning) << "Failed to create clipboard helper environment: "
-                           << GetLastError();
-        return false;
-      }
-      auto environment_guard = util::fail_guard([environment]() {
-        DestroyEnvironmentBlock(environment);
+      const bool launch_as_interactive_user = is_local_system_process();
+      auto token_guard = util::fail_guard([&]() {
+        if (user_token) {
+          CloseHandle(user_token);
+        }
       });
+      auto environment_guard = util::fail_guard([&]() {
+        if (environment) {
+          DestroyEnvironmentBlock(environment);
+        }
+      });
+      if (launch_as_interactive_user) {
+        const DWORD session_id = WTSGetActiveConsoleSessionId();
+        if (session_id == 0xFFFFFFFF ||
+            !WTSQueryUserToken(session_id, &user_token)) {
+          BOOST_LOG(warning) << "Failed to query the interactive user for clipboard helper: "
+                             << GetLastError();
+          return false;
+        }
+        if (!CreateEnvironmentBlock(&environment, user_token, FALSE)) {
+          BOOST_LOG(warning) << "Failed to create clipboard helper environment: "
+                             << GetLastError();
+          return false;
+        }
+      }
 
       SIZE_T attribute_size = 0;
       InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_size);
@@ -170,21 +176,36 @@ namespace platf::windows {
       startup.StartupInfo.lpDesktop =
         const_cast<wchar_t *>(L"winsta0\\default");
       startup.lpAttributeList = attributes;
-      if (!CreateProcessAsUserW(
-            user_token,
-            executable.c_str(),
-            command.data(),
-            nullptr,
-            nullptr,
-            TRUE,
-            CREATE_NO_WINDOW |
-              CREATE_UNICODE_ENVIRONMENT |
-              EXTENDED_STARTUPINFO_PRESENT,
-            environment,
-            nullptr,
-            &startup.StartupInfo,
-            &process
-          )) {
+      const DWORD creation_flags = CREATE_NO_WINDOW |
+                                   EXTENDED_STARTUPINFO_PRESENT |
+                                   (launch_as_interactive_user ? CREATE_UNICODE_ENVIRONMENT : 0);
+      const BOOL launched = launch_as_interactive_user ?
+                              CreateProcessAsUserW(
+                                user_token,
+                                executable.c_str(),
+                                command.data(),
+                                nullptr,
+                                nullptr,
+                                TRUE,
+                                creation_flags,
+                                environment,
+                                nullptr,
+                                &startup.StartupInfo,
+                                &process
+                              ) :
+                              CreateProcessW(
+                                executable.c_str(),
+                                command.data(),
+                                nullptr,
+                                nullptr,
+                                TRUE,
+                                creation_flags,
+                                nullptr,
+                                nullptr,
+                                &startup.StartupInfo,
+                                &process
+                              );
+      if (!launched) {
         BOOST_LOG(warning) << "Failed to launch clipboard helper: "
                            << GetLastError();
         return false;
@@ -229,12 +250,12 @@ namespace platf::windows {
       }
     }
 
-    bool decode_response(
+    file_clipboard_read_result decode_response(
       const std::vector<std::uint8_t> &bytes,
       std::vector<std::filesystem::path> &paths
     ) {
       if (bytes.size() < sizeof(ipc::response_header)) {
-        return false;
+        return file_clipboard_read_result::unavailable;
       }
 
       ipc::response_header header {};
@@ -242,21 +263,21 @@ namespace platf::windows {
       if (header.magic != ipc::protocol_magic ||
           header.version != ipc::protocol_version) {
         BOOST_LOG(warning) << "Clipboard helper returned an invalid response header";
-        return false;
+        return file_clipboard_read_result::unavailable;
       }
       if (header.result == ipc::status::no_files) {
-        return false;
+        return file_clipboard_read_result::no_files;
       }
       if (header.result != ipc::status::success) {
         BOOST_LOG(warning) << "Clipboard helper returned status "
                            << static_cast<std::uint32_t>(header.result)
                            << " with detail 0x"
                            << util::hex(header.detail).to_string_view();
-        return false;
+        return file_clipboard_read_result::unavailable;
       }
       if (header.path_count == 0 ||
           header.path_count > LI_CLIPBOARD_MAX_FILE_ENTRIES) {
-        return false;
+        return file_clipboard_read_result::unavailable;
       }
 
       std::size_t offset = sizeof(header);
@@ -265,14 +286,14 @@ namespace platf::windows {
       for (std::uint32_t index = 0; index < header.path_count; ++index) {
         std::uint32_t characters = 0;
         if (bytes.size() - offset < sizeof(characters)) {
-          return false;
+          return file_clipboard_read_result::unavailable;
         }
         std::memcpy(&characters, bytes.data() + offset, sizeof(characters));
         offset += sizeof(characters);
         if (characters == 0 ||
             characters > ipc::max_path_chars ||
             characters > (bytes.size() - offset) / sizeof(wchar_t)) {
-          return false;
+          return file_clipboard_read_result::unavailable;
         }
 
         std::wstring path(characters, L'\0');
@@ -283,15 +304,15 @@ namespace platf::windows {
         );
         offset += characters * sizeof(wchar_t);
         if (std::find(path.begin(), path.end(), L'\0') != path.end()) {
-          return false;
+          return file_clipboard_read_result::unavailable;
         }
         decoded.emplace_back(std::move(path));
       }
       if (offset != bytes.size()) {
-        return false;
+        return file_clipboard_read_result::unavailable;
       }
       paths = std::move(decoded);
-      return true;
+      return file_clipboard_read_result::files;
     }
 
     bool read_exact(HANDLE pipe, void *data, std::size_t size) {
@@ -488,7 +509,7 @@ namespace platf::windows {
           );
 
         PROCESS_INFORMATION process {};
-        if (!launch_helper_as_interactive_user(
+        if (!launch_helper(
               std::move(arguments),
               inherited_handles,
               process
@@ -850,13 +871,10 @@ namespace platf::windows {
     }
   }  // namespace
 
-  bool get_user_file_clipboard_paths(
+  file_clipboard_read_result read_file_clipboard_paths_with_helper(
     std::vector<std::filesystem::path> &paths
   ) {
     paths.clear();
-    if (!is_local_system_process()) {
-      return false;
-    }
 
     HANDLE read_pipe {};
     HANDLE write_pipe {};
@@ -868,7 +886,7 @@ namespace platf::windows {
     if (!CreatePipe(&read_pipe, &write_pipe, &pipe_security, 0)) {
       BOOST_LOG(warning) << "Failed to create clipboard helper pipe: "
                          << GetLastError();
-      return false;
+      return file_clipboard_read_result::unavailable;
     }
     auto read_pipe_guard = util::fail_guard([read_pipe]() {
       CloseHandle(read_pipe);
@@ -879,7 +897,7 @@ namespace platf::windows {
     if (!SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0)) {
       BOOST_LOG(warning) << "Failed to protect clipboard helper read handle: "
                          << GetLastError();
-      return false;
+      return file_clipboard_read_result::unavailable;
     }
 
     auto arguments =
@@ -889,12 +907,12 @@ namespace platf::windows {
       );
     const HANDLE inherited_handles[] {write_pipe};
     PROCESS_INFORMATION process {};
-    if (!launch_helper_as_interactive_user(
+    if (!launch_helper(
           std::move(arguments),
           inherited_handles,
           process
         )) {
-      return false;
+      return file_clipboard_read_result::unavailable;
     }
     auto process_guard = util::fail_guard([process]() {
       CloseHandle(process.hThread);
@@ -923,7 +941,7 @@ namespace platf::windows {
       TerminateProcess(process.hProcess, ERROR_TIMEOUT);
       WaitForSingleObject(process.hProcess, INFINITE);
       BOOST_LOG(warning) << "Clipboard helper did not exit cleanly";
-      return false;
+      return file_clipboard_read_result::unavailable;
     }
 
     DWORD exit_code = ERROR_GEN_FAILURE;
@@ -932,15 +950,16 @@ namespace platf::windows {
         !pipe_result.ok) {
       BOOST_LOG(warning) << "Clipboard helper failed with exit code "
                          << exit_code;
-      return false;
+      return file_clipboard_read_result::unavailable;
     }
-    if (!decode_response(pipe_result.bytes, paths)) {
-      return false;
+    const auto result = decode_response(pipe_result.bytes, paths);
+    if (result != file_clipboard_read_result::files) {
+      return result;
     }
     BOOST_LOG(info) << "Clipboard helper read "
                     << paths.size()
                     << " top-level file item(s)";
-    return true;
+    return file_clipboard_read_result::files;
   }
 
   user_virtual_clipboard_result set_user_virtual_file_clipboard(

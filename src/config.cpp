@@ -844,34 +844,34 @@ namespace config {
    * @brief Default input configuration values used before file and CLI overrides.
    */
   input_t input {
-    {
+    .keybindings = {
       {0x10, 0xA0},
       {0x11, 0xA2},
       {0x12, 0xA4},
     },
-    -1ms,  // back_button_timeout
-    500ms,  // key_repeat_delay
-    std::chrono::duration<double> {1 / 24.9},  // key_repeat_period
+    .back_button_timeout = -1ms,
+    .key_repeat_delay = 500ms,
+    .key_repeat_period = std::chrono::duration<double> {1 / 24.9},
 
-    {
+    .gamepad = {
       platf::supported_gamepads(nullptr).front().name.data(),
       platf::supported_gamepads(nullptr).front().name.size(),
     },  // Default gamepad
-    {},  // gamepad_driver remains unset until the user chooses a Windows driver policy
-    true,  // back as touchpad click enabled for PlayStation-style gamepads
-    true,  // client gamepads with motion events use PlayStation-style emulation
-    true,  // client gamepads with touchpads use PlayStation-style emulation
-    true,  // virtualhid_randomize_mac
+    .gamepad_driver = {},  // Remains unset until a Windows driver policy is chosen.
+    .ds4_back_as_touchpad_click = true,
+    .motion_as_ds4 = true,
+    .touchpad_as_ds4 = true,
+    .virtualhid_randomize_mac = true,
 
-    true,  // keyboard enabled
-    false,  // key_rightalt_to_key_win
-    true,  // mouse enabled
-    true,  // controller enabled
-    true,  // always send scancodes
-    true,  // high resolution scrolling
-    true,  // native pen/touch support
-    true,  // native touchpad optimization
-    true,  // native cursor support
+    .keyboard = true,
+    .key_rightalt_to_key_win = false,
+    .mouse = true,
+    .controller = true,
+    .always_send_scancodes = true,
+    .high_resolution_scrolling = true,
+    .native_pen_touch = true,
+    .native_touchpad_optimization = true,
+    .native_cursor = true,
   };
 
   /**

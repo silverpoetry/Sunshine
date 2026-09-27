@@ -13,14 +13,12 @@
 #include <cstddef>
 #include <cstring>
 #include <deque>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <objidl.h>
 #include <shldisp.h>
 #include <shlobj.h>
 #include <thread>
-#include <variant>
 #include <windows.h>
 
 extern "C" {
@@ -49,64 +47,6 @@ namespace platf::windows {
       std::uint64_t size {};
       std::uint64_t modified_time_ms {};
     };
-
-    HRESULT read_file_clipboard_paths(std::vector<std::filesystem::path> &paths) {
-      IDataObject *object = nullptr;
-      const auto clipboard_result = OleGetClipboard(&object);
-      if (FAILED(clipboard_result)) {
-        return clipboard_result;
-      }
-      if (!object) {
-        return E_UNEXPECTED;
-      }
-      auto release_object = util::fail_guard([object]() {
-        object->Release();
-      });
-
-      FORMATETC format {
-        CF_HDROP,
-        nullptr,
-        DVASPECT_CONTENT,
-        -1,
-        TYMED_HGLOBAL,
-      };
-      STGMEDIUM medium {};
-      const auto data_result = object->GetData(&format, &medium);
-      if (FAILED(data_result)) {
-        return data_result;
-      }
-      auto release_medium = util::fail_guard([&medium]() {
-        ReleaseStgMedium(&medium);
-      });
-
-      if (medium.tymed != TYMED_HGLOBAL || !medium.hGlobal) {
-        return DV_E_TYMED;
-      }
-
-      const auto drop = static_cast<HDROP>(medium.hGlobal);
-      const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-      if (count == 0 || count > LI_CLIPBOARD_MAX_FILE_ENTRIES) {
-        return DV_E_FORMATETC;
-      }
-
-      std::vector<std::filesystem::path> result;
-      result.reserve(count);
-      for (UINT index = 0; index < count; ++index) {
-        const UINT length = DragQueryFileW(drop, index, nullptr, 0);
-        if (length == 0) {
-          return DV_E_FORMATETC;
-        }
-        std::wstring path(length + 1, L'\0');
-        if (DragQueryFileW(drop, index, path.data(), length + 1) != length) {
-          return DV_E_FORMATETC;
-        }
-        path.resize(length);
-        result.emplace_back(std::move(path));
-      }
-
-      paths = std::move(result);
-      return S_OK;
-    }
 
     HGLOBAL copy_to_global_memory(const void *source, std::size_t size) {
       HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size);
@@ -886,46 +826,10 @@ namespace platf::windows {
         return true;
       }
 
-      bool get_file_paths(std::vector<std::filesystem::path> &paths) {
-        if (!ole_available_) {
-          return false;
-        }
-        auto job = std::make_shared<get_file_paths_job_t>();
-        auto result = job->result.get_future();
-        {
-          std::lock_guard lock(mutex_);
-          jobs_.emplace_back(job);
-          if (!SetEvent(wake_event_)) {
-            jobs_.pop_back();
-            return false;
-          }
-        }
-
-        auto value = result.get();
-        if (FAILED(value.status) || value.paths.empty()) {
-          return false;
-        }
-        paths = std::move(value.paths);
-        return true;
-      }
-
     private:
       struct set_job_t {
         IDataObject *object {};
       };
-
-      struct get_file_paths_result_t {
-        HRESULT status {};
-        std::vector<std::filesystem::path> paths;
-      };
-
-      struct get_file_paths_job_t {
-        std::promise<get_file_paths_result_t> result;
-      };
-
-      using job_t = std::variant<
-        std::shared_ptr<set_job_t>,
-        std::shared_ptr<get_file_paths_job_t>>;
 
       void run() {
         if (!wake_event_) {
@@ -955,7 +859,7 @@ namespace platf::windows {
             QS_ALLINPUT
           );
           if (wait_result == WAIT_OBJECT_0) {
-            std::deque<job_t> jobs;
+            std::deque<std::shared_ptr<set_job_t>> jobs;
             bool stopping;
             {
               std::lock_guard lock(mutex_);
@@ -964,20 +868,8 @@ namespace platf::windows {
               ResetEvent(wake_event_);
             }
             for (const auto &job : jobs) {
-              std::visit(
-                util::overloaded {
-                  [](const std::shared_ptr<set_job_t> &set_job) {
-                    OleSetClipboard(set_job->object);
-                    set_job->object->Release();
-                  },
-                  [](const std::shared_ptr<get_file_paths_job_t> &get_job) {
-                    get_file_paths_result_t result;
-                    result.status = read_file_clipboard_paths(result.paths);
-                    get_job->result.set_value(std::move(result));
-                  },
-                },
-                job
-              );
+              OleSetClipboard(job->object);
+              job->object->Release();
             }
             if (stopping) {
               break;
@@ -999,7 +891,7 @@ namespace platf::windows {
       std::thread thread_;
       std::mutex mutex_;
       std::condition_variable ready_;
-      std::deque<job_t> jobs_;
+      std::deque<std::shared_ptr<set_job_t>> jobs_;
       bool initialized_ {};
       bool ole_available_ {};
       bool stopping_ {};
@@ -1011,14 +903,23 @@ namespace platf::windows {
     }
   }  // namespace
 
-  bool get_file_clipboard_paths(std::vector<std::filesystem::path> &paths) {
+  file_clipboard_result get_file_clipboard_paths(
+    std::vector<std::filesystem::path> &paths
+  ) {
     paths.clear();
 #ifndef SUNSHINE_CLIPBOARD_HELPER
-    if (get_user_file_clipboard_paths(paths)) {
-      return true;
+    switch (read_file_clipboard_paths_with_helper(paths)) {
+      case file_clipboard_read_result::files:
+        return file_clipboard_result::files;
+      case file_clipboard_read_result::no_files:
+        return file_clipboard_result::no_files;
+      case file_clipboard_read_result::unavailable:
+        return file_clipboard_result::unavailable;
     }
+    return file_clipboard_result::unavailable;
+#else
+    return file_clipboard_result::unavailable;
 #endif
-    return clipboard_broker().get_file_paths(paths);
   }
 
   bool set_virtual_file_clipboard(const std::string &transfer_id, std::uint64_t origin_id, std::uint64_t item_id) {
