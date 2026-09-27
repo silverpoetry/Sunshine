@@ -19,6 +19,17 @@ $DocsUrl = "https://docs.lizardbyte.dev/projects/sunshine"
 
 # Set preference variables for output streams
 $InformationPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
+
+# Required setup steps must fail the installer rather than report false success.
+trap {
+    $message = "Sunshine setup failed: $($_.Exception.Message)"
+    [Console]::Error.WriteLine($message)
+    if ($script:LogPath) {
+        Add-Content -LiteralPath $script:LogPath -Value "[ERROR] $message" -Encoding UTF8
+    }
+    exit 1
+}
 
 # Function to write output to both console (with color/stream) and log file (without color)
 function Write-LogMessage {
@@ -233,6 +244,11 @@ if (-not $Action) {
     Write-Information ""
 }
 
+# Resolve the installed helpers before the optional elevated relaunch.
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RootDir = Split-Path -Parent $ScriptDir
+. (Join-Path $ScriptDir 'setup-helpers.ps1')
+
 # Check if running as administrator, if not, relaunch with elevation
 $currentPrincipal = New-Object `
         Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -249,17 +265,15 @@ if (-not $isAdmin) {
 
     try {
         # Relaunch the script with elevation
-        Start-Process powershell.exe -Verb RunAs -ArgumentList $arguments -Wait
-        exit $LASTEXITCODE
+        $elevatedProcess = Start-Process powershell.exe -Verb RunAs -ArgumentList $arguments -PassThru
+        $null = $elevatedProcess.Handle
+        Wait-SetupProcess -Process $elevatedProcess -TimeoutSeconds 300
+        exit $elevatedProcess.ExitCode
     } catch {
         Write-Error "Failed to elevate privileges: $($_.Exception.Message)"
         exit 1
     }
 }
-
-# Get the script directory and root directory
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$RootDir = Split-Path -Parent $ScriptDir
 
 # Set up transcript logging
 $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
@@ -280,7 +294,8 @@ function Invoke-ScriptIfExist {
         [string]$ScriptPath,
         [string]$Arguments = "",
         [string]$Description = "",
-        [string]$Emoji = "🔧"
+        [string]$Emoji = "🔧",
+        [switch]$Required
     )
 
     if ($Description) {
@@ -299,7 +314,6 @@ function Invoke-ScriptIfExist {
                 $process = Start-Process `
                     -FilePath $ScriptPath `
                     -ArgumentList $Arguments `
-                    -Wait `
                     -PassThru `
                     -NoNewWindow `
                     -RedirectStandardOutput $stdoutFile `
@@ -307,12 +321,15 @@ function Invoke-ScriptIfExist {
             } else {
                 $process = Start-Process `
                     -FilePath $ScriptPath `
-                    -Wait `
                     -PassThru `
                     -NoNewWindow `
                     -RedirectStandardOutput $stdoutFile `
                     -RedirectStandardError $stderrFile
             }
+
+            # Retain the handle and wait only for this command, not its descendants.
+            $null = $process.Handle
+            Wait-SetupProcess -Process $process
 
             # Log and display the output
             if (Test-Path $stdoutFile) {
@@ -339,8 +356,7 @@ function Invoke-ScriptIfExist {
             }
 
             if ($process.ExitCode -ne 0) {
-                Write-LogMessage -Message "  ⚠ Script exited with code $($process.ExitCode): $ScriptPath" -Level "Warning"
-                return $process.ExitCode
+                throw "Script exited with code $($process.ExitCode): $ScriptPath"
             } else {
                 Write-LogMessage -Message "  ✓ Done" -Level "Success"
                 return 0
@@ -355,6 +371,9 @@ function Invoke-ScriptIfExist {
             }
         }
     } else {
+        if ($Required) {
+            throw "Required setup script is missing: $ScriptPath"
+        }
         Write-LogMessage -Message "  ⓘ Skipped (script not found)" -Level "Information" -Color "DarkGray"
         return 0
     }
@@ -385,11 +404,13 @@ function Invoke-SunshineIfExist {
             $process = Start-Process `
                 -FilePath $SunshinePath `
                 -ArgumentList $Arguments `
-                -Wait `
                 -PassThru `
                 -NoNewWindow `
                 -RedirectStandardOutput $stdoutFile `
                 -RedirectStandardError $stderrFile
+
+            $null = $process.Handle
+            Wait-SetupProcess -Process $process
 
             # Log and display the output
             if (Test-Path $stdoutFile) {
@@ -416,8 +437,7 @@ function Invoke-SunshineIfExist {
             }
 
             if ($process.ExitCode -ne 0) {
-                Write-LogMessage -Message "  ⚠ Sunshine exited with code $($process.ExitCode)" -Level "Warning"
-                return $process.ExitCode
+                throw "Sunshine exited with code $($process.ExitCode): $Arguments"
             } else {
                 Write-LogMessage -Message "  ✓ Done" -Level "Success"
                 return 0
@@ -468,11 +488,13 @@ if ($Action -eq "install") {
             $icaclsProcess = Start-Process `
                 -FilePath "icacls.exe" `
                 -ArgumentList "`"$RootDir`" /reset" `
-                -Wait `
                 -PassThru `
                 -NoNewWindow `
                 -RedirectStandardOutput $stdoutFile `
                 -RedirectStandardError $stderrFile
+
+            $null = $icaclsProcess.Handle
+            Wait-SetupProcess -Process $icaclsProcess
 
             # Log and display the output
             if (Test-Path $stdoutFile) {
@@ -544,20 +566,7 @@ if ($Action -eq "install") {
         -Emoji "⚙️"
     Write-Information ""
 
-    # 3. Add firewall rules
-    $currentStep++
-    Write-Progress `
-        -Activity "Installing Sunshine" `
-        -Status "Configuring firewall" `
-        -PercentComplete (($currentStep / $totalSteps) * 100)
-    $addFirewallScript = Join-Path $RootDir "scripts\add-firewall-rule.bat"
-    Invoke-ScriptIfExist `
-        -ScriptPath $addFirewallScript `
-        -Description "Adding firewall rules" `
-        -Emoji "🛡️"
-    Write-Information ""
-
-    # 4. Install service
+    # 3. Install service
     $currentStep++
     Write-Progress `
         -Activity "Installing Sunshine" `
@@ -566,11 +575,12 @@ if ($Action -eq "install") {
     $installServiceScript = Join-Path $RootDir "scripts\install-service.bat"
     Invoke-ScriptIfExist `
         -ScriptPath $installServiceScript `
+        -Required `
         -Description "Installing Windows Service" `
         -Emoji "⚡"
     Write-Information ""
 
-    # 5. Configure autostart
+    # 4. Configure autostart
     $currentStep++
     Write-Progress `
         -Activity "Installing Sunshine" `
@@ -581,6 +591,19 @@ if ($Action -eq "install") {
         -ScriptPath $autostartScript `
         -Description "Configuring autostart" `
         -Emoji "🚀"
+    Write-Information ""
+
+    # 5. Add firewall rules
+    $currentStep++
+    Write-Progress `
+        -Activity "Installing Sunshine" `
+        -Status "Configuring firewall" `
+        -PercentComplete (($currentStep / $totalSteps) * 100)
+    $addFirewallScript = Join-Path $RootDir "scripts\add-firewall-rule.bat"
+    Invoke-ScriptIfExist `
+        -ScriptPath $addFirewallScript `
+        -Description "Adding firewall rules" `
+        -Emoji "🛡️"
     Write-Information ""
 
     Write-Progress -Activity "Installing Sunshine" -Completed

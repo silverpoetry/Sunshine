@@ -354,6 +354,13 @@ brew uninstall sunshine
 
 #### Installer (recommended)
 
+The MSI installer also reconfigures the Windows service during a repair installation.
+Required setup failures are reported as installation failures. Setup commands have bounded
+waits so a stuck command cannot indefinitely prevent installation from completing.
+Detailed setup logs are written to `%TEMP%\Sunshine\logs\install` in the account running setup.
+If installation was interrupted after removing the old service, run the MSI repair operation
+to restore the service without resetting the existing Sunshine configuration or paired clients.
+
 > [!CAUTION]
 > The msi installer is preferred moving forward. Before using a different type of installer, you should manually
 > uninstall the previous installation.

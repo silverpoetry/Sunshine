@@ -38,6 +38,7 @@ install(TARGETS sunshine-clipboard-helper RUNTIME DESTINATION "tools" COMPONENT 
 
 # Mandatory scripts
 install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/sunshine-setup.ps1"
+        "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/setup-helpers.ps1"
         DESTINATION "scripts"
         COMPONENT assets)
 install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/service/"

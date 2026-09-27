@@ -12,9 +12,12 @@ set "SERVICE_CONFIG_FILE=%SERVICE_CONFIG_DIR%\service_start_type.txt"
 rem Set service to demand start. It will be changed to auto later if the user selected that option.
 set SERVICE_START_TYPE=demand
 
-rem Remove the legacy SunshineSvc service
-net stop sunshinesvc
-sc delete sunshinesvc
+rem Remove the legacy service only when it exists.
+sc qc sunshinesvc >nul 2>&1
+if %ERRORLEVEL%==0 (
+    net stop sunshinesvc >nul 2>&1
+    sc delete sunshinesvc
+)
 
 rem Check if SunshineService already exists
 sc qc %SERVICE_NAME% > nul 2>&1
@@ -59,9 +62,12 @@ echo Setting service start type set to: [!SERVICE_START_TYPE!]
 
 rem Run the sc command to create/reconfigure the service
 sc %SC_CMD% %SERVICE_NAME% binPath= "\"%SERVICE_BIN%\"" start= %SERVICE_START_TYPE% DisplayName= "Sunshine Service"
+if errorlevel 1 exit /b %ERRORLEVEL%
 
 rem Set the description of the service
 sc description %SERVICE_NAME% "Sunshine is a self-hosted game stream host for Moonlight."
+if errorlevel 1 exit /b %ERRORLEVEL%
 
 rem Start the new service
 net start %SERVICE_NAME%
+exit /b %ERRORLEVEL%
