@@ -18,6 +18,7 @@
 #include <winrt/windows.graphics.capture.h>
 
 // local includes
+#include "capture_policy.h"
 #include "src/platform/common.h"
 #include "src/utility.h"
 #include "src/video.h"
@@ -313,6 +314,8 @@ namespace platf::dxgi {
     int init(const ::video::config_t &config, const std::string &display_name, bool validate_dxgi_duplication = true);
 
     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override;
+
+    std::optional<capture_switch_t> capture_switch;  ///< Desktop monitor for explicitly enabled WGC fallback.
 
     factory1_t factory;  ///< DXGI factory used to enumerate adapters and outputs.
     adapter_t adapter;  ///< DXGI adapter containing the selected output.

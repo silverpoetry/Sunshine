@@ -249,7 +249,24 @@ namespace platf::dxgi {
 
     sleep_overshoot_logger.reset();
 
+    auto capture_backend_changed = [&](bool force = false) {
+      if (capture_switch) {
+        if (auto backend = capture_switch->poll(capture_switch_t::clock_t::now(), force)) {
+          BOOST_LOG(info) << "Input desktop changed; switching capture to "
+                          << (*backend == capture_backend_e::duplication ? "Desktop Duplication" : "Windows.Graphics.Capture");
+          return true;
+        }
+      }
+      return false;
+    };
+
     while (true) {
+      // Check desktop identity even when WGC supplies black frames or no frames.
+      // Reinitialization also recreates encoder surfaces for the new backend.
+      if (capture_backend_changed()) {
+        return capture_e::reinit;
+      }
+
       // This will return false if the HDR state changes or for any number of other
       // display or GPU changes. We should reinit to examine the updated state of
       // the display subsystem. It is recommended to call this once per frame.
@@ -325,6 +342,12 @@ namespace platf::dxgi {
         }
       }
 
+      // A desktop switch can race an in-flight frame request. Recheck on failure
+      // before treating it as a fatal capture error and ending the stream.
+      if (status == capture_e::error && capture_backend_changed(true)) {
+        return capture_e::reinit;
+      }
+
       switch (status) {
         case platf::capture_e::reinit:
         case platf::capture_e::error:
@@ -347,6 +370,9 @@ namespace platf::dxgi {
 
       status = release_snapshot();
       if (status != platf::capture_e::ok) {
+        if (status == capture_e::error && capture_backend_changed(true)) {
+          return capture_e::reinit;
+        }
         return status;
       }
     }
@@ -1010,37 +1036,59 @@ namespace platf::dxgi {
 
 namespace platf {
   /**
-   * Pick a display adapter and capture method.
-   * @param hwdevice_type enables possible use of hardware encoder
+   * @brief Pick a display adapter and capture method for the current desktop.
+   * @param hwdevice_type Memory type required by the encoder.
+   * @param display_name Display output selected for the stream.
+   * @param config Video configuration for the stream.
+   * @return Initialized display, or null when the selected backend is unavailable.
    */
   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
-    if (config::video.capture == "ddx" || config::video.capture.empty()) {
-      if (hwdevice_type == mem_type_e::dxgi) {
-        auto disp = std::make_shared<dxgi::display_ddup_vram_t>();
+    std::optional<dxgi::capture_backend_e> desktop_backend;
+    if (dxgi::uses_wgc_desktop_fallback(config::video.capture, config::video.wgc_secure_desktop_fallback)) {
+      desktop_backend = dxgi::capture_backend_for_desktop(dxgi::query_input_desktop());
 
-        if (!disp->init(config, display_name)) {
+      // DD may have attached this capture thread to Winlogon. Synchronize before
+      // initializing either backend, including the return to the default desktop.
+      syncThreadDesktop();
+    }
+
+    auto init_display = [&]<class Display>() -> std::shared_ptr<display_t> {
+      auto disp = std::make_shared<Display>();
+      if (disp->init(config, display_name)) {
+        return nullptr;
+      }
+      if (desktop_backend) {
+        disp->capture_switch.emplace(*desktop_backend);
+        BOOST_LOG(info) << "WGC desktop fallback: using "
+                        << (*desktop_backend == dxgi::capture_backend_e::duplication ? "Desktop Duplication" : "Windows.Graphics.Capture");
+      }
+      return disp;
+    };
+
+    const bool use_duplication = desktop_backend ? *desktop_backend == dxgi::capture_backend_e::duplication :
+                                                  config::video.capture == "ddx" || config::video.capture.empty();
+    const bool use_wgc = desktop_backend ? *desktop_backend == dxgi::capture_backend_e::wgc :
+                                          config::video.capture == "wgc" || config::video.capture.empty();
+
+    if (use_duplication) {
+      if (hwdevice_type == mem_type_e::dxgi) {
+        if (auto disp = init_display.template operator()<dxgi::display_ddup_vram_t>()) {
           return disp;
         }
       } else if (hwdevice_type == mem_type_e::system) {
-        auto disp = std::make_shared<dxgi::display_ddup_ram_t>();
-
-        if (!disp->init(config, display_name)) {
+        if (auto disp = init_display.template operator()<dxgi::display_ddup_ram_t>()) {
           return disp;
         }
       }
     }
 
-    if (config::video.capture == "wgc" || config::video.capture.empty()) {
+    if (use_wgc) {
       if (hwdevice_type == mem_type_e::dxgi) {
-        auto disp = std::make_shared<dxgi::display_wgc_vram_t>();
-
-        if (!disp->init(config, display_name)) {
+        if (auto disp = init_display.template operator()<dxgi::display_wgc_vram_t>()) {
           return disp;
         }
       } else if (hwdevice_type == mem_type_e::system) {
-        auto disp = std::make_shared<dxgi::display_wgc_ram_t>();
-
-        if (!disp->init(config, display_name)) {
+        if (auto disp = init_display.template operator()<dxgi::display_wgc_ram_t>()) {
           return disp;
         }
       }

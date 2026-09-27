@@ -166,6 +166,8 @@
     "bind_address_desc": "Set the specific IP address Sunshine will bind to. If left blank, Sunshine will bind to all available addresses.",
     "capture": "Force a Specific Capture Method",
     "capture_desc": "On automatic mode Sunshine will use the first one that works. NvFBC requires patched nvidia drivers.",
+    "wgc_secure_desktop_fallback": "Automatically Handle Secure Desktops (WGC)",
+    "wgc_secure_desktop_fallback_desc": "Temporarily switch WGC to DirectX Desktop Duplication for UAC prompts, sign-in and other system desktops, then restore WGC on the normal desktop. Requires Sunshine to run as the LocalSystem service to capture secure desktops. Only applies when Windows.Graphics.Capture is selected.",
     "cert": "Certificate",
     "cert_desc": "The certificate used for the web UI and Moonlight client pairing. For best compatibility, this should have an RSA-2048 public key.",
     "channels": "Maximum Connected Clients",

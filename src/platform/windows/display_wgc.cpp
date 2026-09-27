@@ -851,11 +851,14 @@ namespace platf::dxgi {
     }
   }
 
+  /**
+   * @brief Disconnect helper IPC and reap the process with a bounded wait.
+   * @details Broken command pipes already cause the helper to stop its workers.
+   * Do not flush or synchronously send a shutdown request here: a WGC worker can
+   * be stalled during a desktop switch, so waiting for it would block fallback.
+   */
   void wgc_capture_t::stop_helper() {
     if (helper_pipe) {
-      helper_ipc::message_header message = helper_ipc::make_header(helper_ipc::message_type::shutdown, sizeof(message));
-      write_exact(helper_pipe, &message, sizeof(message));
-      FlushFileBuffers(helper_pipe);
       DisconnectNamedPipe(helper_pipe);
       CloseHandle(helper_pipe);
       helper_pipe = nullptr;

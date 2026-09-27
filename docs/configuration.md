@@ -2284,7 +2284,47 @@ editing the `conf` file in a text editor. Use the examples as reference.
         <td>wgc</td>
         <td>(beta feature) Use Windows.Graphics.Capture to capture the display.
             @note{Applies to Windows only.}
-            @attention{This capture method is not compatible with the Sunshine service.}</td>
+            The Sunshine service captures the interactive desktop through its WGC helper.
+            Enable `wgc_secure_desktop_fallback` to handle secure desktops automatically.</td>
+    </tr>
+</table>
+
+### wgc_secure_desktop_fallback
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            When `capture = wgc`, temporarily use DirectX Desktop Duplication if the input desktop changes
+            from the normal interactive desktop, for example during a UAC prompt, sign-in or a system
+            shutdown screen. Automatically restore WGC when the normal desktop becomes active again.
+            If Windows cannot identify the input desktop, attempt Desktop Duplication until the normal
+            desktop is confirmed. The saved capture method and streaming session remain unchanged.
+            @note{Applies to Windows with explicitly selected WGC only. Automatic capture selection and
+            explicitly selected Desktop Duplication are unaffected.}
+            @attention{Capturing a secure desktop requires the Sunshine service running as LocalSystem.
+            This option does not elevate Sunshine or change Windows desktop permissions. It cannot
+            keep a stream running after Windows stops Sunshine or the graphics subsystem during shutdown.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">enabled</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            wgc_secure_desktop_fallback = enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td rowspan="2">Choices</td>
+        <td>disabled</td>
+        <td>Keep using WGC on every desktop.</td>
+    </tr>
+    <tr>
+        <td>enabled</td>
+        <td>Switch to Desktop Duplication for system desktops and return to WGC afterward.</td>
     </tr>
 </table>
 

@@ -1,6 +1,7 @@
 <script setup>
 import { ref } from 'vue'
 import PlatformLayout from '../../PlatformLayout.vue'
+import Checkbox from '../../Checkbox.vue'
 
 const props = defineProps([
   'platform',
@@ -85,6 +86,15 @@ const config = ref(props.config)
       </select>
       <div class="form-text">{{ $t('config.capture_desc') }}</div>
     </div>
+
+    <!-- WGC secure desktop fallback -->
+    <Checkbox v-if="platform === 'windows' && config.capture === 'wgc'"
+              class="mb-3"
+              id="wgc_secure_desktop_fallback"
+              locale-prefix="config"
+              v-model="config.wgc_secure_desktop_fallback"
+              default="true"
+    ></Checkbox>
 
     <!-- Encoder -->
     <div class="mb-3">
