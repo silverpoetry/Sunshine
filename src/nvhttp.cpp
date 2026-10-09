@@ -94,10 +94,18 @@ namespace nvhttp {
     boost::asio::ssl::context context;  ///< TLS server context configured with Sunshine's certificate and protocol policy.
 
     /**
-     * @brief Enable client-certificate verification after the listening socket is bound.
+     * @brief Initialize listener-scoped TLS resumption and client-certificate verification after binding.
      */
     void after_bind() override {
       if (verify) {
+        // Mutual-TLS session resumption requires a non-empty session ID
+        // context. Scope cached sessions to this listener, as Server<HTTPS>
+        // does, before enabling client-certificate verification.
+        auto session_id_context = std::to_string(acceptor->local_endpoint().port()) + ':';
+        session_id_context.append(config.address.rbegin(), config.address.rend());
+        if (SSL_CTX_set_session_id_context(context.native_handle(), reinterpret_cast<const unsigned char *>(session_id_context.data()), static_cast<unsigned int>(std::min<std::size_t>(session_id_context.size(), SSL_MAX_SSL_SESSION_ID_LENGTH))) != 1) {
+          throw std::runtime_error("Unable to initialize GameStream TLS session context");
+        }
         context.set_verify_mode(boost::asio::ssl::verify_peer | boost::asio::ssl::verify_fail_if_no_peer_cert | boost::asio::ssl::verify_client_once);
         context.set_verify_callback([](int verified, boost::asio::ssl::verify_context &ctx) {
           // To respond with an error message, a connection must be established
@@ -1242,6 +1250,9 @@ namespace nvhttp {
     tree.put("root.uniqueid", http::unique_id);
     tree.put("root.HttpsPort", net::map_port(PORT_HTTPS));
     tree.put("root.ExternalPort", net::map_port(PORT_HTTP));
+    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+      tree.put("root.TlsSessionResumption", 1);
+    }
     tree.put("root.MaxLumaPixelsHEVC", video::active_hevc_mode > 1 ? "1869449984" : "0");
 
     // Only include the MAC address for requests sent from paired clients over HTTPS.

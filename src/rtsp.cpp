@@ -14,6 +14,7 @@ extern "C" {
 #include <array>
 #include <cctype>
 #include <format>
+#include <mutex>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -29,6 +30,7 @@ extern "C" {
 #include "logging.h"
 #include "network.h"
 #include "rtsp.h"
+#include "rtsp_connection.h"
 #include "stream.h"
 #include "sync.h"
 #include "video.h"
@@ -152,13 +154,23 @@ namespace rtsp_stream {
      */
     socket_t(boost::asio::io_context &io_context, std::function<void(tcp::socket &sock, launch_session_t &, msg_t &&)> &&handle_data_fn):
         handle_data_fn {std::move(handle_data_fn)},
-        sock {io_context} {
+        sock {io_context},
+        read_deadline {io_context} {
     }
 
     /**
      * @brief Queue an asynchronous read to begin the next message.
      */
     void read() {
+      // Bound idle/partial requests, including the gap between reused messages.
+      const auto generation = ++read_generation;
+      read_deadline.expires_after(15s);
+      read_deadline.async_wait([weak = weak_from_this(), generation](const boost::system::error_code &ec) {
+        if (auto socket = weak.lock(); !ec && socket && socket->read_generation == generation) {
+          boost::system::error_code close_error;
+          socket->sock.close(close_error);
+        }
+      });
       if (begin == std::end(msg_buf) || (session->rtsp_cipher && begin + sizeof(encrypted_rtsp_header_t) >= std::end(msg_buf))) {
         BOOST_LOG(error) << "RTSP: read(): Exceeded maximum rtsp packet size: "sv << msg_buf.size();
 
@@ -222,7 +234,7 @@ namespace rtsp_stream {
       auto payload_length = header->payload_length();
 
       // Check if we have enough space to read this message
-      if (socket->begin + sizeof(*header) + payload_length >= std::end(socket->msg_buf)) {
+      if (payload_length == 0 || payload_length >= socket->msg_buf.size() - sizeof(*header) - (socket->begin - socket->msg_buf.data())) {
         BOOST_LOG(error) << "RTSP: handle_read_encrypted_header(): Exceeded maximum rtsp packet size: "sv << socket->msg_buf.size();
 
         respond(socket->sock, *socket->session, nullptr, 400, "BAD REQUEST", 0, {});
@@ -450,12 +462,29 @@ namespace rtsp_stream {
      * @param req Parsed RTSP request being handled.
      */
     void handle_data(msg_t &&req) {
+      ++read_generation;
+      read_deadline.cancel();
+      const auto version = getOptionContent(req->options, const_cast<char *>(persistent_connection_header));
+      const auto keep_open = connection_lifetime.continue_after(
+        session->rtsp_cipher.has_value(), req->message.request.command, version ? version : "");
       handle_data_fn(sock, *session, std::move(req));
+      if (keep_open && sock.is_open()) {
+        begin = msg_buf.data();
+        crlf = nullptr;
+        read();
+      } else {
+        boost::system::error_code ec;
+        sock.shutdown(boost::asio::socket_base::shutdown_type::shutdown_both, ec);
+        sock.close(ec);
+      }
     }
 
     std::function<void(tcp::socket &sock, launch_session_t &, msg_t &&)> handle_data_fn;  ///< Command dispatcher installed by the RTSP server.
 
     tcp::socket sock;  ///< TCP socket connected to the RTSP client.
+    boost::asio::steady_timer read_deadline;  ///< Absolute deadline for receiving one complete request.
+    std::uint64_t read_generation = 0;  ///< Prevent expired callbacks from closing a later request.
+    connection_lifetime_t connection_lifetime;  ///< Negotiated startup-only connection reuse policy.
 
     std::array<char, 2048> msg_buf;  ///< Receive buffer for one RTSP request header and payload.
 
@@ -527,6 +556,10 @@ namespace rtsp_stream {
      * @param req Parsed RTSP request being handled.
      */
     void handle_msg(tcp::socket &sock, launch_session_t &session, msg_t &&req) {
+      if (session.canceled.load()) {
+        respond(sock, session, nullptr, 455, "METHOD NOT VALID IN THIS STATE", req->sequenceNumber, {});
+        return;
+      }
       auto func = _map_cmd_cb.find(req->message.request.command);
       if (func != std::end(_map_cmd_cb)) {
         func->second(this, sock, session, std::move(req));
@@ -534,8 +567,6 @@ namespace rtsp_stream {
         cmd_not_found(sock, session, std::move(req));
       }
 
-      boost::system::error_code ec;
-      sock.shutdown(boost::asio::socket_base::shutdown_type::shutdown_both, ec);
     }
 
     /**
@@ -553,9 +584,12 @@ namespace rtsp_stream {
       }
 
       auto socket = std::move(next_socket);
+      boost::system::error_code option_error;
+      socket->sock.set_option(tcp::no_delay {true}, option_error);
 
       auto launch_session {launch_event.view(0s)};
       if (launch_session) {
+        BOOST_LOG(debug) << "Accepted RTSP startup socket"sv;
         // Associate the current RTSP session with this socket and start reading
         socket->session = launch_session;
         socket->read();
@@ -594,23 +628,34 @@ namespace rtsp_stream {
      * @param launch_session Streaming session information.
      */
     void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+      std::lock_guard lock {launch_mutex};
       // If a launch event is still pending, don't overwrite it.
       if (launch_event.view(0s)) {
         return;
       }
 
       // Raise the new launch session to prepare for the RTSP handshake
+      const auto id = launch_session->id;
       launch_event.raise(std::move(launch_session));
 
-      // Arm the timer to expire this launch session if the client times out
-      raised_timer.expires_after(config::stream.ping_timeout);
-      raised_timer.async_wait([this](const boost::system::error_code &ec) {
-        if (!ec) {
-          auto discarded = launch_event.pop(0s);
-          if (discarded) {
+      // Publish immediately for the first TCP accept, but arm the timer on
+      // its owning I/O context. Old callbacks must not discard a newer launch.
+      asio::post(io_context, [this, id]() {
+        std::lock_guard lock {launch_mutex};
+        const auto pending = launch_event.view(0s);
+        if (!pending || pending->id != id) {
+          return;
+        }
+        raised_timer.expires_after(config::stream.ping_timeout);
+        raised_timer.async_wait([this, id](const boost::system::error_code &ec) {
+          std::lock_guard lock {launch_mutex};
+          const auto pending = launch_event.view(0s);
+          if (!ec && pending && pending->id == id) {
+            const auto discarded = launch_event.pop(0s);
+            discarded->canceled.store(true);
             BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
           }
-        }
+        });
       });
     }
 
@@ -619,6 +664,7 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
+      std::lock_guard lock {launch_mutex};
       // We currently only support a single pending RTSP session,
       // so the ID should always match the one for that session.
       auto launch_session = launch_event.view(0s);
@@ -626,8 +672,8 @@ namespace rtsp_stream {
         if (launch_session->id != launch_session_id) {
           BOOST_LOG(error) << "Attempted to clear unexpected session: "sv << launch_session_id << " vs "sv << launch_session->id;
         } else {
-          raised_timer.cancel();
           launch_event.pop();
+          cancel_unused_launch_timer();
         }
       }
     }
@@ -651,6 +697,13 @@ namespace rtsp_stream {
      * @examples_end
      */
     void clear(bool all = true) {
+      if (all) {
+        std::lock_guard lock {launch_mutex};
+        if (const auto canceled = launch_event.pop(0s)) {
+          canceled->canceled.store(true);
+        }
+        cancel_unused_launch_timer();
+      }
       auto lg = _session_slots.lock();
 
       for (auto i = _session_slots->begin(); i != _session_slots->end();) {
@@ -672,6 +725,15 @@ namespace rtsp_stream {
      * @param cert Certificate data or object used by the operation.
      */
     void clear_by_cert(std::string_view cert) {
+      {
+        std::lock_guard lock {launch_mutex};
+        const auto pending = launch_event.view(0s);
+        if (pending && pending->client_cert == cert) {
+          pending->canceled.store(true);
+          launch_event.pop(0s);
+          cancel_unused_launch_timer();
+        }
+      }
       auto lg = _session_slots.lock();
       for (auto i = _session_slots->begin(); i != _session_slots->end();) {
         auto &slot = *(*i);
@@ -727,6 +789,20 @@ namespace rtsp_stream {
     }
 
   private:
+    /**
+     * @brief Cancel an abandoned launch deadline without touching a newer pending launch.
+     * @note Called under launch_mutex; cancellation runs on the RTSP I/O context.
+     */
+    void cancel_unused_launch_timer() {
+      asio::post(io_context, [this]() {
+        std::lock_guard lock {launch_mutex};
+        if (!launch_event.view(0s)) {
+          raised_timer.cancel();
+        }
+      });
+    }
+
+    std::mutex launch_mutex;  ///< Serialize pending-launch publication, cancellation and timeout expiry.
     std::unordered_map<std::string_view, cmd_func_t> _map_cmd_cb;
 
     sync_util::sync_t<std::set<std::shared_ptr<stream::session_t>>> _session_slots;
@@ -783,10 +859,13 @@ namespace rtsp_stream {
 
     while (bytes_send != sv.size()) {
       boost::system::error_code ec;
-      bytes_send += sock.send(boost::asio::buffer(sv.substr(bytes_send)), 0, ec);
+      const auto sent = sock.send(boost::asio::buffer(sv.substr(bytes_send)), 0, ec);
+      bytes_send += sent;
 
-      if (ec) {
+      if (ec || sent == 0) {
         BOOST_LOG(error) << "RTSP: Couldn't send data over tcp socket: "sv << ec.message();
+        boost::system::error_code close_error;
+        sock.close(close_error);
         return -1;
       }
     }
@@ -802,6 +881,13 @@ namespace rtsp_stream {
    * @param resp RTSP response string to send to the client.
    */
   void respond(tcp::socket &sock, launch_session_t &session, msg_t &resp) {
+    // A failed handshake step is terminal even when reuse was negotiated.
+    auto close_on_error = util::fail_guard([&]() {
+      if (resp->message.response.statusCode != 200) {
+        boost::system::error_code ec;
+        sock.close(ec);
+      }
+    });
     auto payload = std::make_pair(resp->payload, resp->payloadLength);
 
     // Restore response message for proper destruction
@@ -896,12 +982,20 @@ namespace rtsp_stream {
    */
   void cmd_option(rtsp_server_t *server, tcp::socket &sock, launch_session_t &session, msg_t &&req) {
     OPTION_ITEM option {};
+    OPTION_ITEM persistent_option {};
 
     // I know these string literals will not be modified
     option.option = const_cast<char *>("CSeq");
 
     auto seqn_str = std::to_string(req->sequenceNumber);
     option.content = const_cast<char *>(seqn_str.c_str());
+
+    const auto version = getOptionContent(req->options, const_cast<char *>(persistent_connection_header));
+    if (requests_persistent_connection(session.rtsp_cipher.has_value(), req->message.request.command, version ? version : "")) {
+      persistent_option.option = const_cast<char *>(persistent_connection_header);
+      persistent_option.content = const_cast<char *>("1");
+      option.next = &persistent_option;
+    }
 
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
   }
