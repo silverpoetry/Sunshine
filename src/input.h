@@ -86,6 +86,15 @@ namespace input {
 
 #ifdef SUNSHINE_TESTS
   namespace testing {
+    using mouse_sink_t = std::function<void(float, float, int, bool)>;  ///< Absolute motion or button output recorder.
+    /** @brief Get the mouse recorder for deterministic multi-client tests. */
+    mouse_sink_t &mouse_sink();
+    /** @brief Dispatch an absolute motion (button zero) or a button through the production handlers. */
+    void dispatch_mouse(std::shared_ptr<input_t> &input, int x, int y, int button, bool release);
+    /** @brief Exercise a single client's mouse disconnect cleanup synchronously. */
+    void reset_mouse(const std::shared_ptr<input_t> &input);
+    /** @brief Dispatch relative movement through the production handler to the fake mouse. */
+    void dispatch_relative(std::shared_ptr<input_t> &input);
     /**
      * @brief Replace the global platform input backend for a unit test.
      *

@@ -875,6 +875,18 @@ TEST_F(KeyboardPassthroughTest, DeliversKeysThroughTheVirtualKeyboard) {
   EXPECT_FALSE(keyboard.last_submitted_event().pressed);
 }
 
+TEST_F(KeyboardPassthroughTest, DisconnectAndForeignKeyUpLeaveOtherStreamKeysDown) {
+  auto other = input::alloc(std::make_shared<safe::mail_raw_t>(), "other-stream");
+  press(VKEY_A);
+  input::testing::send_keyboard_packet(other, VKEY_A, 0, 0, true);
+  input::testing::send_keyboard_packet(other, VKEY_B, 0, 0, false);
+  EXPECT_EQ(taken(), (std::vector<std::string> {pressed(VKEY_A), pressed(VKEY_B)}));
+  input::reset(other);
+  EXPECT_EQ(taken(), (std::vector<std::string> {released(VKEY_B)}));
+  release(VKEY_A);
+  EXPECT_EQ(taken(), (std::vector<std::string> {released(VKEY_A)}));
+}
+
 TEST_F(KeyboardPassthroughTest, ReleasesHeldKeysAsThemselvesWithoutKeybindings) {
   press(VKEY_LMENU, MODIFIER_ALT);
   press(VKEY_A, MODIFIER_ALT);

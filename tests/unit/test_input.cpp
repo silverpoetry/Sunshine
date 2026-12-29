@@ -88,6 +88,7 @@ namespace {
     void TearDown() override {
       input::testing::set_input_packet_hook({});
       input::testing::set_input_task_sink({});
+      input::testing::mouse_sink() = {};
       input::terminate_gamepads();
       input::testing::set_platform_input({});
       context_ = nullptr;
@@ -255,6 +256,7 @@ TEST_F(InputGamepadSessionTest, RejectsMalformedBatchablePacketsAtQueueIngress) 
   }
 }
 
+/** @brief Two clients interleave absolute, relative, button, drag and disconnect events. */
 TEST_F(InputGamepadSessionTest, SerializesArrivalAndStatePacketsForOneController) {
   ASSERT_FALSE(task_pool.running());
   config::input.gamepad = "auto";
@@ -361,6 +363,56 @@ TEST_F(InputGamepadSessionTest, YieldsAfterBoundedPacketBatch) {
   EXPECT_EQ(scheduled.size(), 2);
 }
 
+TEST_F(InputGamepadSessionTest, RestoresOnlyTheClickingClientsAbsolutePointer) {
+  config::input.mouse = true;
+  auto mail = std::make_shared<safe::mail_raw_t>();
+  auto first = input::alloc(mail, "mouse-A");
+  auto second = input::alloc(std::make_shared<safe::mail_raw_t>(), "touchpad-B");
+  mail->event<input::touch_port_t>(mail::touch_port)->raise(input::touch_port_t {{0, 0, 1000, 1000, 1000, 1000}, 1000, 1000, 0, 0, 1, 1, 1000, 1000});
+  std::vector<std::array<int, 3>> events;
+  input::testing::mouse_sink() = [&](float x, float y, int button, bool release) {
+    events.push_back({static_cast<int>(x), static_cast<int>(y), release ? -button : button});
+  };
+  input::testing::dispatch_mouse(first, 112, 731, 0, false);
+  input::testing::dispatch_relative(second);
+  input::testing::dispatch_mouse(first, 0, 0, BUTTON_X2, false);
+  ASSERT_EQ(events.size(), 3U);
+  EXPECT_EQ(events[1], (std::array<int, 3> {112, 731, 0}));
+  EXPECT_EQ(events[2][2], BUTTON_X2);
+  input::testing::dispatch_mouse(second, 0, 0, BUTTON_X2, true);
+  input::testing::reset_mouse(second);
+  EXPECT_EQ(events.size(), 3U);
+  input::testing::reset_mouse(first);
+  EXPECT_EQ(events.back()[2], -BUTTON_X2);
+  input::testing::dispatch_relative(first);
+  input::testing::dispatch_mouse(first, 0, 0, BUTTON_RIGHT, false);
+  EXPECT_EQ(events.size(), 5U);
+  EXPECT_EQ(events.back()[2], BUTTON_RIGHT);
+  input::testing::reset_mouse(first);
+}
+
+TEST_F(InputGamepadSessionTest, IsolatesLiveStreamsWithImportedCredentialsAndReusesOnlyPausedDevices) {
+  const std::string id = "shared-profile";
+  auto a = input::alloc(std::make_shared<safe::mail_raw_t>(), id);
+  auto b = input::alloc(std::make_shared<safe::mail_raw_t>(), id);
+  ASSERT_NE(a, b);
+  const platf::gamepad_arrival_t metadata {LI_CTYPE_XBOX, 0, 0};
+  const auto pad_a = input::testing::alloc_gamepad(a, 0, metadata);
+  const auto pad_b = input::testing::alloc_gamepad(b, 0, metadata);
+  ASSERT_GE(pad_a, 0);
+  ASSERT_GE(pad_b, 0);
+  ASSERT_NE(pad_a, pad_b);
+  input::reset(a);
+  auto resumed = input::alloc(std::make_shared<safe::mail_raw_t>(), id);
+  EXPECT_EQ(resumed, a);
+  EXPECT_NE(resumed, b);
+  EXPECT_EQ(input::testing::gamepad_id(resumed, 0), pad_a);
+  EXPECT_EQ(input::testing::gamepad_id(b, 0), pad_b);
+  input::terminate_gamepads(id);
+  EXPECT_EQ(input::testing::gamepad_id(resumed, 0), -1);
+  EXPECT_EQ(input::testing::gamepad_id(b, 0), -1);
+}
+
 TEST_F(InputGamepadSessionTest, ReusesGamepadsAcrossPauseAndDestroysThemOnTermination) {
   const std::string session_id = "paired-client-certificate";
   auto first_mail = std::make_shared<safe::mail_raw_t>();
@@ -374,6 +426,7 @@ TEST_F(InputGamepadSessionTest, ReusesGamepadsAcrossPauseAndDestroysThemOnTermin
   EXPECT_EQ(runtime().active_device_count(), active_devices_before_gamepad + 1);
 
   const std::weak_ptr<input::input_t> paused = first;
+  input::reset(first);
   first.reset();
   EXPECT_FALSE(paused.expired());
   EXPECT_EQ(runtime().active_device_count(), active_devices_before_gamepad + 1);
