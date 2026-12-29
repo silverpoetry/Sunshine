@@ -138,6 +138,9 @@ TEST(RtspResponseTest, CommonDispatcherPreservesResponsesWithoutServerContext) {
 
     rtsp_stream::launch_session_t session {};
     rtsp_stream::msg_t request {new RTSP_MESSAGE {}};
+    // The local OPTIONS handler checks the command when negotiating persistent RTSP.
+    request->message.request.command = const_cast<char *>(handler == &rtsp_stream::cmd_option ?
+        "OPTIONS" : handler == &rtsp_stream::cmd_describe ? "DESCRIBE" : "PLAY");
     request->sequenceNumber = 42;
     handler(nullptr, server_socket, session, std::move(request));
     server_socket.shutdown(tcp::socket::shutdown_send);
@@ -174,6 +177,7 @@ TEST(RtspDescribeTest, SurroundParamsCompensateClientRotationForEveryStreamConfi
 
   rtsp_stream::launch_session_t session {};
   rtsp_stream::msg_t request {new RTSP_MESSAGE {}};
+  request->message.request.command = const_cast<char *>("DESCRIBE");
   rtsp_stream::cmd_describe(nullptr, server_socket, session, std::move(request));
   server_socket.shutdown(tcp::socket::shutdown_send);
 

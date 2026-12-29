@@ -310,6 +310,8 @@ TEST(SetEnetAddressTest, RejectsUnresolvableHostName) {
   ENetAddress addr {};
 
   EXPECT_FALSE(net::set_enet_address(addr, "sunshine-test.invalid", 47999));
+  EXPECT_FALSE(net::set_enet_address(addr, "sunshine-test.INVALID.", 47999));
+  EXPECT_FALSE(net::set_enet_address(addr, "", 47999));
 }
 
 /**

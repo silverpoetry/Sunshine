@@ -410,6 +410,9 @@ TEST_F(InputGamepadSessionTest, ReplaysMotionAndRumbleAfterResumedControllerArri
   }
 
   for (int reconnect = 0; reconnect < 3; ++reconnect) {
+    // The local host permits simultaneous streams with the same client ID.
+    // Only a paused input may be reused by a subsequent connection.
+    input::reset(stream_input);
     auto resumed_mail = std::make_shared<safe::mail_raw_t>();
     auto resumed = input::alloc(resumed_mail, session_id);
     ASSERT_EQ(resumed, stream_input);

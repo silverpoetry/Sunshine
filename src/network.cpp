@@ -5,6 +5,7 @@
 // standard includes
 #include <algorithm>
 #include <sstream>
+#include <boost/algorithm/string/predicate.hpp>
 
 // local includes
 #include "config.h"
@@ -208,6 +209,15 @@ namespace net {
     boost::system::error_code ec;
     const auto address = ip::make_address(host, ec);
     if (ec) {
+      // Wildcard DNS proxies can synthesize a routable answer even for the
+      // reserved .invalid suffix. A bind address must never use that answer.
+      std::string_view name {host};
+      if (name.ends_with('.')) {
+        name.remove_suffix(1);
+      }
+      if (name.empty() || boost::iequals(name, "invalid") || boost::iends_with(name, ".invalid")) {
+        return false;
+      }
       // Not a numeric address, so resolve the host name through ENet
       return enet_address_set_host(&addr, host.c_str()) == 0 && enet_address_set_port(&addr, port) == 0;
     }
