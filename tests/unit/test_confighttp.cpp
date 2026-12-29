@@ -387,6 +387,25 @@ protected:
     BaseTest::TearDown();
   }
 
+  /**
+   * @brief Build authenticated JSON POST headers with a fresh CSRF token.
+   *
+   * @return Headers suitable for POST /api/apps.
+   */
+  SimpleWeb::CaseInsensitiveMultimap authenticated_json_headers() {
+    SimpleWeb::CaseInsensitiveMultimap auth_headers;
+    auth_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    const auto token_response = client->request("GET", "/csrf-token-test", "", auth_headers);
+    EXPECT_EQ(token_response->status_code, "200 OK");
+    const auto csrf_token = nlohmann::json::parse(token_response->content.string()).at("csrf_token").get<std::string>();
+
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    headers.emplace("Content-Type", "application/json");
+    headers.emplace("X-CSRF-Token", csrf_token);
+    return headers;
+  }
+
   static std::string create_auth_header(const std::string &username, const std::string &password) {
     return "Basic " + SimpleWeb::Crypto::Base64::encode(username + ":" + password);
   }
