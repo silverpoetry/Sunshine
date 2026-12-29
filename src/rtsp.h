@@ -42,17 +42,20 @@ namespace rtsp_stream {
 
     std::optional<crypto::cipher::gcm_t> rtsp_cipher;  ///< AES-GCM cipher used once encrypted RTSP is negotiated.
     std::atomic_bool canceled {false};  ///< Reject requests on startup sockets retained after explicit cancellation.
+    std::atomic_bool announced {false};  ///< Prevent a retry from superseding a session already starting its workers.
     std::string rtsp_url_scheme;  ///< URL scheme selected by the RTSP SETUP flow.
     uint32_t rtsp_iv_counter;  ///< Counter value mixed into encrypted RTSP IVs.
     std::string client_cert;  ///< PEM certificate for the paired Moonlight client.
+    std::string launch_peer;  ///< Normalized HTTPS peer used to distinguish concurrent copies of a paired profile.
   };
 
   /**
    * @brief Queue a launch session until the RTSP client connects.
    *
    * @param launch_session Session state prepared by the GameStream launch handler.
+   * @return False when another handshake owns the RTSP startup slot.
    */
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
+  [[nodiscard]] bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
 
   /**
    * @brief Clear state for the specified launch session.

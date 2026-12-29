@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(stream_lifecycle_client LANGUAGES C)
+set(BUILD_SHARED_LIBS OFF)
+set(BUILD_TESTING OFF)
+add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../../third-party/moonlight-common-c" core)
+add_executable(stream-lifecycle-client ../stream_lifecycle_client.c)
+target_link_libraries(stream-lifecycle-client PRIVATE moonlight-common-c)

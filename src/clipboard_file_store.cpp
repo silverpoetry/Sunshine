@@ -1,9 +1,13 @@
 #include "clipboard_file_store.h"
 
+#include "logging.h"
+#include "utility.h"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -17,12 +21,11 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "logging.h"
-#include "utility.h"
-
 #ifdef _WIN32
   #include <windows.h>
   #include <wtsapi32.h>
+#else
+  #include <sys/stat.h>
 #endif
 
 extern "C" {
@@ -492,8 +495,9 @@ namespace clipboard_file_store {
                entries.begin(),
                entries.end(),
                [authorized_origin_id](const auto &entry) {
-        return entry.second.authorized_origin_id == authorized_origin_id;
-      }) >= static_cast<std::ptrdiff_t>(max_sources_per_origin);
+                 return entry.second.authorized_origin_id == authorized_origin_id;
+               }
+             ) >= static_cast<std::ptrdiff_t>(max_sources_per_origin);
     }
 
     chunk_result_t read_local_chunk(
@@ -1184,6 +1188,228 @@ namespace clipboard_file_store {
       return {.error = "user_file_access_unavailable"};
     }
     return std::move(*result);
+  }
+
+  namespace {
+    std::size_t active_readers {};  ///< Global streaming handle budget, protected by store_mutex.
+    std::unordered_map<std::uint64_t, std::size_t> readers_by_origin;  ///< Per-session handle budget.
+
+    /** @brief Reserve bounded resources until an opened response finishes or is canceled. */
+    struct reader_slot {
+      std::uint64_t origin;  ///< Session owning this slot.
+
+      /** @brief Admit at most four streams per session and sixteen globally. */
+      explicit reader_slot(std::uint64_t value):
+          origin(value) {
+        std::lock_guard lock(store_mutex);
+        if (active_readers >= 16 || readers_by_origin[origin] >= 4) {
+          throw std::runtime_error("stream_limit");
+        }
+        ++active_readers;
+        ++readers_by_origin[origin];
+      }
+
+      /** @brief Release capacity on all completion and error paths. */
+      ~reader_slot() {
+        std::lock_guard lock(store_mutex);
+        --active_readers;
+        if (--readers_by_origin[origin] == 0) {
+          readers_by_origin.erase(origin);
+        }
+      }
+    };
+
+    /** @brief One opened file, with revocation and source-consistency checks. */
+    class local_file_reader final: public file_reader {
+    public:
+      /** @brief Open under the caller's file-access identity and seek once. */
+      local_file_reader(std::string id, std::uint64_t origin, file_t file, std::uint64_t offset, std::shared_ptr<reader_slot> slot):
+          id_(std::move(id)),
+          origin_(origin),
+          file_(std::move(file)),
+          position_(offset),
+          slot_(std::move(slot)) {
+        check_metadata();
+#ifdef _WIN32
+        // Denying write/delete sharing freezes this opened version for the transfer.
+        handle_ = CreateFileW(file_.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+          throw std::runtime_error("source_busy_or_unavailable");
+        }
+        LARGE_INTEGER position;
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(handle_, position, nullptr, FILE_BEGIN)) {
+          CloseHandle(handle_);
+          handle_ = INVALID_HANDLE_VALUE;
+          throw std::runtime_error("seek_failed");
+        }
+#else
+        handle_ = std::fopen(file_.path.c_str(), "rb");
+        if (!handle_ || fseeko(handle_, static_cast<off_t>(offset), SEEK_SET) != 0) {
+          if (handle_) {
+            std::fclose(handle_);
+          }
+          handle_ = nullptr;
+          throw std::runtime_error("open_failed");
+        }
+#endif
+        try {
+          check_metadata();
+#ifdef _WIN32
+          if (!GetFileInformationByHandle(handle_, &snapshot_)) {
+            throw std::runtime_error("stat_failed");
+          }
+          const std::uint64_t opened_size = (static_cast<std::uint64_t>(snapshot_.nFileSizeHigh) << 32) | snapshot_.nFileSizeLow;
+#else
+          if (fstat(fileno(handle_), &snapshot_) != 0) {
+            throw std::runtime_error("stat_failed");
+          }
+          const std::uint64_t opened_size = snapshot_.st_size;
+#endif
+          if (opened_size != file_.size) {
+            throw std::runtime_error("source_changed");
+          }
+        } catch (...) {
+          close_handle();
+          throw;
+        }
+      }
+
+      /** @brief Release the opened source. */
+      ~local_file_reader() override {
+        close_handle();
+      }
+
+      /** @brief Return the manifest size. */
+      std::uint64_t size() const override {
+        return file_.size;
+      }
+
+      /** @brief Reposition the opened handle without reopening the file. */
+      void seek(std::uint64_t offset) override {
+        if (offset > file_.size || offset > INT64_MAX) {
+          throw std::runtime_error("invalid_range");
+        }
+#ifdef _WIN32
+        LARGE_INTEGER position;
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(handle_, position, nullptr, FILE_BEGIN)) {
+          throw std::runtime_error("seek_failed");
+        }
+#else
+        if (fseeko(handle_, static_cast<off_t>(offset), SEEK_SET) != 0) {
+          throw std::runtime_error("seek_failed");
+        }
+#endif
+        position_ = offset;
+      }
+
+      /** @brief Read sequentially, checking authorization and the final source state. */
+      std::size_t read(char *destination, std::size_t capacity) override {
+        {
+          std::lock_guard lock(store_mutex);
+          auto entry = entries.find(id_);
+          if (entry == entries.end() || entry->second.authorized_origin_id != origin_ ||
+              entry->second.expires_at < clock_t::now()) {
+            throw std::runtime_error("source_released");
+          }
+          entry->second.expires_at = clock_t::now() + std::chrono::seconds(source_ttl_seconds);
+        }
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(capacity, file_.size - position_));
+#ifdef _WIN32
+        DWORD actual = 0;
+        if (count > MAXDWORD || !ReadFile(handle_, destination, static_cast<DWORD>(count), &actual, nullptr) || actual != count) {
+          throw std::runtime_error("read_failed");
+        }
+#else
+        if (std::fread(destination, 1, count, handle_) != count) {
+          throw std::runtime_error("read_failed");
+        }
+#endif
+        position_ += count;
+        // Do not send the final bytes if the source ceased matching the manifest.
+        // Check the opened handle rather than the path: reads may run after the
+        // opening thread reverted its Windows user impersonation.
+#ifdef _WIN32
+        BY_HANDLE_FILE_INFORMATION current {};
+        if (!GetFileInformationByHandle(handle_, &current) ||
+            current.nFileSizeHigh != snapshot_.nFileSizeHigh || current.nFileSizeLow != snapshot_.nFileSizeLow ||
+            CompareFileTime(&current.ftLastWriteTime, &snapshot_.ftLastWriteTime) != 0) {
+          throw std::runtime_error("source_changed");
+        }
+#else
+        struct stat current {};
+        if (fstat(fileno(handle_), &current) != 0 || current.st_size != snapshot_.st_size ||
+            current.st_mtime != snapshot_.st_mtime || current.st_ctime != snapshot_.st_ctime) {
+          throw std::runtime_error("source_changed");
+        }
+#endif
+        return count;
+      }
+
+    private:
+      /** @brief Validate the manifest snapshot before open and before completing a response. */
+      void check_metadata() const {
+        std::error_code error;
+        if (!fs::is_regular_file(file_.path, error) || fs::file_size(file_.path, error) != file_.size ||
+            (file_.modified_time && fs::last_write_time(file_.path, error) != *file_.modified_time) || error) {
+          throw std::runtime_error("source_changed");
+        }
+      }
+
+      /** @brief Close the native handle without throwing. */
+      void close_handle() noexcept {
+#ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) {
+          CloseHandle(handle_);
+          handle_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (handle_) {
+          std::fclose(handle_);
+          handle_ = nullptr;
+        }
+#endif
+      }
+
+      std::string id_;  ///< Transfer owning this reader.
+      std::uint64_t origin_;  ///< Session authorized to read the source.
+      file_t file_;  ///< Manifest snapshot.
+      std::uint64_t position_;  ///< Next byte offset.
+      std::shared_ptr<reader_slot> slot_;  ///< Global and session resource reservation.
+#ifdef _WIN32
+      HANDLE handle_ {INVALID_HANDLE_VALUE};  ///< Read-only, non-writable source version.
+      BY_HANDLE_FILE_INFORMATION snapshot_ {};  ///< Opened handle metadata.
+#else
+      std::FILE *handle_ {};  ///< Opened source stream.
+      struct stat snapshot_ {};  ///< Opened handle metadata.
+#endif
+    };
+  }  // namespace
+
+  std::unique_ptr<file_reader> open_file(const std::string &id, std::uint64_t origin, std::uint32_t index, std::uint64_t offset) {
+    file_t file;
+    {
+      std::lock_guard lock(store_mutex);
+      sweep_locked(clock_t::now());
+      auto entry = entries.find(id);
+      if (entry == entries.end() || entry->second.authorized_origin_id != origin ||
+          entry->second.remote_source || index >= entry->second.files.size()) {
+        throw std::runtime_error("not_found");
+      }
+      file = entry->second.files[index];
+      if (file.type != LI_CLIPBOARD_FILE_TYPE_REGULAR || offset > file.size || offset > INT64_MAX) {
+        throw std::runtime_error("invalid_range");
+      }
+    }
+    auto slot = std::make_shared<reader_slot>(origin);
+    auto reader = with_current_user_file_access([&]() -> std::unique_ptr<file_reader> {
+      return std::make_unique<local_file_reader>(id, origin, std::move(file), offset, slot);
+    });
+    if (!reader) {
+      throw std::runtime_error("user_file_access_unavailable");
+    }
+    return std::move(*reader);
   }
 
   void sweep_expired() {

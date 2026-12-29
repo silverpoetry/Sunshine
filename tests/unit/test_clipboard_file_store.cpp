@@ -1,8 +1,8 @@
 #include <fstream>
 #include <future>
+#include <gtest/gtest.h>
 #include <stdexcept>
 #include <string_view>
-#include <gtest/gtest.h>
 
 extern "C" {
 #include <moonlight-common-c/src/Clipboard.h>
@@ -18,7 +18,7 @@ namespace {
 
   constexpr char canonical_manifest_hex[] =
 #include "../../third-party/moonlight-common-c/tests/fixtures/ClipboardManifestV1.inc"
-  ;
+    ;
 
   std::uint8_t hex_nibble(char value) {
     if (value >= '0' && value <= '9') {
@@ -188,9 +188,10 @@ TEST_F(ClipboardFileStoreTest, TransfersManifestAndChunksOnDemand) {
   ASSERT_TRUE(local.ok) << local.error;
 
   EXPECT_FALSE(clipboard_file_store::get_manifest(
-    local.id,
-    host_origin
-  ).ok);
+                 local.id,
+                 host_origin
+  )
+                 .ok);
   auto local_manifest = clipboard_file_store::get_manifest(
     local.id,
     client_origin
@@ -217,9 +218,10 @@ TEST_F(ClipboardFileStoreTest, TransfersManifestAndChunksOnDemand) {
   );
   ASSERT_TRUE(remote.ok) << remote.error;
   ASSERT_TRUE(clipboard_file_store::resolve_remote_offer(
-    remote.id,
-    client_origin
-  ).ok);
+                remote.id,
+                client_origin
+  )
+                .ok);
 
   auto pending_manifest = std::async(std::launch::async, [&]() {
     return clipboard_file_store::get_manifest(
@@ -321,15 +323,17 @@ TEST_F(ClipboardFileStoreTest, ReleasesLocalOfferWithAuthorizedClient) {
 
   clipboard_file_store::release_origin(host_origin);
   EXPECT_TRUE(clipboard_file_store::get_manifest(
-    local.id,
-    client_origin
-  ).ok);
+                local.id,
+                client_origin
+  )
+                .ok);
 
   clipboard_file_store::release_origin(client_origin);
   EXPECT_FALSE(clipboard_file_store::get_manifest(
-    local.id,
-    client_origin
-  ).ok);
+                 local.id,
+                 client_origin
+  )
+                 .ok);
 }
 
 TEST_F(ClipboardFileStoreTest, BoundsSourcesPerAuthorizedOrigin) {
@@ -356,18 +360,21 @@ TEST_F(ClipboardFileStoreTest, BoundsSourcesPerAuthorizedOrigin) {
   EXPECT_EQ(overflow.error, "source_limit");
 
   EXPECT_FALSE(clipboard_file_store::release_local_source(
-    ids.front(),
-    client_origin + 1
-  ).ok);
+                 ids.front(),
+                 client_origin + 1
+  )
+                 .ok);
   ASSERT_TRUE(clipboard_file_store::release_local_source(
-    ids.front(),
-    client_origin
-  ).ok);
+                ids.front(),
+                client_origin
+  )
+                .ok);
   EXPECT_TRUE(clipboard_file_store::register_local_offer(
-    {source_root / "folder"},
-    client_origin,
-    "bounded-after-release"
-  ).ok);
+                {source_root / "folder"},
+                client_origin,
+                "bounded-after-release"
+  )
+                .ok);
 }
 
 TEST_F(ClipboardFileStoreTest, ReleasesEitherSourceDirectionThroughSharedApi) {
@@ -385,17 +392,20 @@ TEST_F(ClipboardFileStoreTest, ReleasesEitherSourceDirectionThroughSharedApi) {
   ASSERT_TRUE(remote.ok) << remote.error;
 
   EXPECT_FALSE(clipboard_file_store::release_source(
-    local.id,
-    origin + 1
-  ).ok);
+                 local.id,
+                 origin + 1
+  )
+                 .ok);
   ASSERT_TRUE(clipboard_file_store::release_source(
-    local.id,
-    origin
-  ).ok);
+                local.id,
+                origin
+  )
+                .ok);
   ASSERT_TRUE(clipboard_file_store::release_source(
-    remote.id,
-    origin
-  ).ok);
+                remote.id,
+                origin
+  )
+                .ok);
 
   EXPECT_FALSE(clipboard_file_store::get_manifest(local.id, origin).ok);
   EXPECT_FALSE(clipboard_file_store::resolve_remote_offer(remote.id, origin).ok);
@@ -408,23 +418,26 @@ TEST_F(ClipboardFileStoreTest, RejectsWrongOriginAndUnsolicitedResponses) {
   ASSERT_TRUE(remote.ok);
 
   EXPECT_FALSE(clipboard_file_store::resolve_remote_offer(
-    remote.id,
-    99
-  ).ok);
+                 remote.id,
+                 99
+  )
+                 .ok);
   EXPECT_TRUE(clipboard_file_store::resolve_remote_offer(
-    remote.id,
-    32
-  ).ok);
+                remote.id,
+                32
+  )
+                .ok);
   EXPECT_FALSE(clipboard_file_store::get_manifest(remote.id, 99).ok);
 
   clipboard_file_store::digest_t digest {};
   EXPECT_FALSE(clipboard_file_store::fulfill_remote_request(
-    remote.id,
-    32,
-    "not-a-request",
-    {1},
-    digest
-  ).ok);
+                 remote.id,
+                 32,
+                 "not-a-request",
+                 {1},
+                 digest
+  )
+                 .ok);
 
   auto pending = std::async(std::launch::async, [&]() {
     return clipboard_file_store::get_manifest(remote.id, 32);
@@ -487,9 +500,10 @@ TEST_F(ClipboardFileStoreTest, RejectsWrongOriginAndUnsolicitedResponses) {
 
   clipboard_file_store::release_origin(32);
   EXPECT_FALSE(clipboard_file_store::resolve_remote_offer(
-    remote.id,
-    32
-  ).ok);
+                 remote.id,
+                 32
+  )
+                 .ok);
 }
 
 TEST_F(ClipboardFileStoreTest, AppliesBackpressureToPendingChunkRequests) {
@@ -520,12 +534,13 @@ TEST_F(ClipboardFileStoreTest, AppliesBackpressureToPendingChunkRequests) {
   );
   ASSERT_TRUE(manifest_request.found) << manifest_request.error;
   ASSERT_TRUE(clipboard_file_store::fulfill_remote_request(
-    remote.id,
-    origin,
-    manifest_request.request_id,
-    local_manifest.bytes,
-    local_manifest.sha256
-  ).ok);
+                remote.id,
+                origin,
+                manifest_request.request_id,
+                local_manifest.bytes,
+                local_manifest.sha256
+  )
+                .ok);
   ASSERT_TRUE(pending_manifest.get().ok);
 
   std::vector<std::future<clipboard_file_store::chunk_result_t>> pending;
@@ -570,9 +585,10 @@ TEST_F(ClipboardFileStoreTest, AppliesBackpressureToPendingChunkRequests) {
   EXPECT_EQ(overflow_result.error, "backpressure");
 
   ASSERT_TRUE(clipboard_file_store::release_remote_source(
-    remote.id,
-    origin
-  ).ok);
+                remote.id,
+                origin
+  )
+                .ok);
   for (auto &request : pending) {
     ASSERT_EQ(
       request.wait_for(std::chrono::seconds(1)),
@@ -595,9 +611,10 @@ TEST_F(ClipboardFileStoreTest, ReleasingRemoteOfferWakesLongPoll) {
   });
 
   EXPECT_FALSE(clipboard_file_store::release_remote_source(
-    remote.id,
-    99
-  ).ok);
+                 remote.id,
+                 99
+  )
+                 .ok);
   auto released = clipboard_file_store::release_remote_source(
     remote.id,
     42
@@ -613,7 +630,83 @@ TEST_F(ClipboardFileStoreTest, ReleasingRemoteOfferWakesLongPoll) {
 
   // Release is idempotent so cancellation retries are harmless.
   EXPECT_TRUE(clipboard_file_store::release_remote_source(
-    remote.id,
-    42
-  ).ok);
+                remote.id,
+                42
+  )
+                .ok);
+}
+
+TEST_F(ClipboardFileStoreTest, ContinuousReaderSeeksAndRevokes) {
+  auto source = clipboard_file_store::register_local_offer({source_root / "folder" / "hello.txt"}, 77, "stream");
+  ASSERT_TRUE(source.ok);
+  auto manifest = clipboard_file_store::get_manifest(source.id, 77);
+  ASSERT_TRUE(manifest.ok);
+  auto file = first_regular_file(manifest.bytes);
+  EXPECT_THROW(clipboard_file_store::open_file(source.id, 78, file.index, 0), std::runtime_error);
+  EXPECT_THROW(clipboard_file_store::open_file(source.id, 77, file.index, 6), std::runtime_error);
+  auto reader = clipboard_file_store::open_file(source.id, 77, file.index, 0);
+  EXPECT_EQ(reader->size(), 5);
+  char bytes[8] {};
+  EXPECT_EQ(reader->read(bytes, 2), 2);
+  EXPECT_EQ(std::string(bytes, 2), "he");
+  reader->seek(1);
+  EXPECT_EQ(reader->read(bytes, 8), 4);
+  EXPECT_EQ(std::string(bytes, 4), "ello");
+  EXPECT_EQ(reader->read(bytes, 8), 0);
+  clipboard_file_store::release_origin(77);
+  EXPECT_THROW(reader->read(bytes, 1), std::runtime_error);
+}
+
+TEST_F(ClipboardFileStoreTest, ContinuousReaderRejectsChangedSource) {
+  auto path = source_root / "folder" / "hello.txt";
+  auto source = clipboard_file_store::register_local_offer({path}, 77, "changed");
+  ASSERT_TRUE(source.ok);
+  auto manifest = clipboard_file_store::get_manifest(source.id, 77);
+  ASSERT_TRUE(manifest.ok);
+  auto file = first_regular_file(manifest.bytes);
+  std::ofstream(path, std::ios::binary) << "changed size";
+  EXPECT_THROW(clipboard_file_store::open_file(source.id, 77, file.index, 0), std::runtime_error);
+}
+
+TEST_F(ClipboardFileStoreTest, ContinuousReaderSupportsEmptyFile) {
+  auto path = source_root / "zero";
+  std::ofstream(path).close();
+  auto source = clipboard_file_store::register_local_offer({path}, 77, "empty-stream");
+  ASSERT_TRUE(source.ok);
+  auto manifest = clipboard_file_store::get_manifest(source.id, 77);
+  ASSERT_TRUE(manifest.ok);
+  auto file = first_regular_file(manifest.bytes);
+  auto reader = clipboard_file_store::open_file(source.id, 77, file.index, 0);
+  char value;
+  EXPECT_EQ(reader->size(), 0);
+  EXPECT_EQ(reader->read(&value, 1), 0);
+}
+
+#ifdef _WIN32
+TEST_F(ClipboardFileStoreTest, ContinuousReaderPreventsConcurrentWriter) {
+  auto path = source_root / "folder" / "hello.txt";
+  auto source = clipboard_file_store::register_local_offer({path}, 77, "locked-stream");
+  ASSERT_TRUE(source.ok);
+  auto manifest = clipboard_file_store::get_manifest(source.id, 77);
+  auto file = first_regular_file(manifest.bytes);
+  auto reader = clipboard_file_store::open_file(source.id, 77, file.index, 0);
+  std::ofstream writer(path, std::ios::binary);
+  EXPECT_FALSE(writer.is_open());
+  reader.reset();
+  writer.open(path, std::ios::binary);
+  EXPECT_TRUE(writer.is_open());
+}
+#endif
+
+TEST_F(ClipboardFileStoreTest, StreamingHandleBudgetIsReleased) {
+  auto source = clipboard_file_store::register_local_offer({source_root / "folder" / "hello.txt"}, 77, "stream-budget");
+  auto manifest = clipboard_file_store::get_manifest(source.id, 77);
+  auto file = first_regular_file(manifest.bytes);
+  std::vector<std::unique_ptr<clipboard_file_store::file_reader>> readers;
+  for (int i = 0; i < 4; ++i) {
+    readers.push_back(clipboard_file_store::open_file(source.id, 77, file.index, 0));
+  }
+  EXPECT_THROW(clipboard_file_store::open_file(source.id, 77, file.index, 0), std::runtime_error);
+  readers.pop_back();
+  EXPECT_NO_THROW(clipboard_file_store::open_file(source.id, 77, file.index, 0));
 }

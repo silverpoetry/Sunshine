@@ -82,6 +82,19 @@ namespace confighttp {
   using https_handler_t = std::function<void(resp_https_t, req_https_t)>;
 
   namespace {
+    /**
+     * @brief Return the restart action, replaceable only in unit-test builds.
+     * @return Callback invoked after the HTTP acknowledgement has been sent.
+     */
+    auto &restart_action() {
+#ifdef SUNSHINE_TESTS
+      static std::function<void()> action = platf::restart;
+#else
+      static const std::function<void()> action = platf::restart;
+#endif
+      return action;
+    }
+
     using license_status_provider_t = std::function<lvh::LicenseResult()>;  ///< Provider for the current libvirtualhid license status.
 #if defined(linux) || defined(__FreeBSD__) || defined(SUNSHINE_TESTS)
     using portal_token_path_provider_t = std::function<fs::path()>;  ///< Provider for the XDG Portal token path.
@@ -163,6 +176,10 @@ namespace confighttp {
   };
 
 #ifdef SUNSHINE_TESTS
+  void set_restart_action_for_testing(std::function<void()> action) {
+    restart_action() = action ? std::move(action) : platf::restart;
+  }
+
   void set_virtual_input_license_status_provider_for_testing(virtual_input_license_status_provider_t status_provider) {
     virtual_input_license_status_provider() = std::move(status_provider);
   }
@@ -1955,8 +1972,14 @@ namespace confighttp {
 
     print_req(request);
 
-    // We may not return from this call
-    platf::restart();
+    // Acknowledge the authenticated request before stopping the HTTPS server.
+    // Otherwise every successful restart looks like a network failure to the UI.
+    send_response(response, nlohmann::json {{"status", true}});
+    response->close_connection_after_response = true;
+    response->send([](const SimpleWeb::error_code &) {
+      // The operator's restart request remains valid if the browser disconnects.
+      restart_action()();
+    });
   }
 
   /**

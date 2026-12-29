@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -79,6 +80,29 @@ namespace clipboard_file_store {
   manifest_result_t get_manifest(const std::string &id, std::uint64_t authorized_origin_id);
 
   chunk_result_t read_chunk(const std::string &id, std::uint64_t authorized_origin_id, std::uint32_t file_index, std::uint64_t offset, std::size_t length);
+
+  /** @brief Opened, bounded-memory source for a continuous authenticated download. */
+  class file_reader {
+  public:
+    /** @brief Release the source handle. */
+    virtual ~file_reader() = default;
+    /** @brief Return the immutable manifest size. */
+    virtual std::uint64_t size() const = 0;
+    /** @brief Seek within the immutable manifest size for a single HTTP range. */
+    virtual void seek(std::uint64_t offset) = 0;
+    /** @brief Read at most capacity bytes; throw if revoked, changed or truncated. */
+    virtual std::size_t read(char *destination, std::size_t capacity) = 0;
+  };
+
+  /**
+   * @brief Open one manifest file at offset, retaining its handle until the reader is destroyed.
+   * @param id Transfer identity.
+   * @param authorized_origin_id Active clipboard session identity.
+   * @param file_index Manifest entry index.
+   * @param offset First byte to read, including EOF for empty files.
+   * @return Reader or an exception if the source is unavailable or changed.
+   */
+  std::unique_ptr<file_reader> open_file(const std::string &id, std::uint64_t authorized_origin_id, std::uint32_t file_index, std::uint64_t offset);
 
   void sweep_expired();
   void release_origin(std::uint64_t authorized_origin_id);

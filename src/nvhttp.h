@@ -92,6 +92,9 @@ namespace nvhttp {
    */
   class SunshineHTTPS: public SimpleWeb::HTTPS {
   public:
+    std::string verified_cert;  ///< Paired identity bound to this TLS connection, including keep-alive requests.
+    std::string verified_name;  ///< Name corresponding to verified_cert.
+
     /**
      * @brief Construct an HTTPS connection using Sunshine's TLS context.
      *
@@ -102,10 +105,21 @@ namespace nvhttp {
         SimpleWeb::HTTPS(io_context, ctx) {
     }
 
+    /**
+     * @brief Send a best-effort TLS close notification without waiting for the peer.
+     * @details Connections can be destroyed on the sole HTTPS I/O thread. A
+     * blocking TLS shutdown there waits for the peer's close_notify and prevents
+     * all other connections and timeout handlers from running. User nonblocking
+     * mode makes Asio return would_block instead; always release the transport,
+     * including when the socket is already closed or changing its mode fails.
+     */
     virtual ~SunshineHTTPS() {
-      // Gracefully shutdown the TLS connection
       SimpleWeb::error_code ec;
-      shutdown(ec);
+      lowest_layer().non_blocking(true, ec);
+      if (!ec) {
+        shutdown(ec);
+      }
+      lowest_layer().close(ec);
     }
   };
 

@@ -13,6 +13,7 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -99,6 +100,7 @@ protected:
   std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTPS>> client;
   std::jthread server_thread;
   unsigned short port = 0;
+  std::atomic_int restart_calls {0};  ///< Restart side effects observed after response transmission.
 
   std::string saved_username;
   std::string saved_password;
@@ -112,6 +114,9 @@ protected:
 
   void SetUp() override {
     BaseTest::SetUp();
+    confighttp::set_restart_action_for_testing([this]() {
+      ++restart_calls;
+    });
     nvhttp::expire_pair_sessions(std::chrono::steady_clock::time_point::max());
     confighttp::set_virtual_input_license_status_provider_for_testing([]() {
       lvh::LicenseStatus license;
@@ -333,6 +338,7 @@ protected:
     server->resource["^/pairing-test$"]["GET"] = confighttp::getPendingPairings;
     server->resource["^/pairing-test$"]["POST"] = confighttp::savePin;
     server->resource["^/portal-token-reset-test$"]["POST"] = confighttp::resetPortalToken;
+    server->resource["^/restart-test$"]["POST"] = confighttp::restart;
     server->default_resource["GET"] = confighttp::getFallbackPage;
 
     // Start server
@@ -368,6 +374,7 @@ protected:
     }
     confighttp::reset_virtual_input_license_status_provider_for_testing();
     confighttp::reset_portal_token_path_provider_for_testing();
+    confighttp::set_restart_action_for_testing({});
 
     config::sunshine.username = saved_username;
     config::sunshine.password = saved_password;
@@ -2018,3 +2025,37 @@ TEST_F(BrowseDirectoryTest, GetWindowsDrives_EntriesHaveCorrectFormat) {
   }
 }
 #endif
+
+/** @brief Unauthenticated callers cannot trigger a process restart. */
+TEST_F(ConfigHttpTest, RestartRejectsUnauthenticatedRequests) {
+  const auto response = client->request("POST", "/restart-test");
+  EXPECT_EQ(response->status_code, "401 Unauthorized");
+  EXPECT_EQ(restart_calls.load(), 0);
+}
+
+/** @brief Cross-origin browser requests cannot bypass restart CSRF protection. */
+TEST_F(ConfigHttpTest, RestartRejectsCrossOriginRequestWithoutCsrfToken) {
+  SimpleWeb::CaseInsensitiveMultimap headers;
+  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  headers.emplace("Origin", "https://untrusted.example");
+  const auto response = client->request("POST", "/restart-test", "", headers);
+  EXPECT_NE(response->status_code, "200 OK");
+  EXPECT_EQ(restart_calls.load(), 0);
+}
+
+/** @brief The actual HTTPS restart endpoint sends a complete success response. */
+TEST_F(ConfigHttpTest, RestartAcknowledgesRequestAndInvokesActionOnce) {
+  SimpleWeb::CaseInsensitiveMultimap headers;
+  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  const auto token_response = client->request("GET", "/csrf-token-test", "", headers);
+  const auto token = nlohmann::json::parse(token_response->content.string()).at("csrf_token").get<std::string>();
+  headers.emplace("X-CSRF-Token", token);
+  const auto response = client->request("POST", "/restart-test", "", headers);
+  ASSERT_EQ(response->status_code, "200 OK");
+  EXPECT_TRUE(nlohmann::json::parse(response->content.string()).at("status").get<bool>());
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (restart_calls.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(restart_calls.load(), 1);
+}

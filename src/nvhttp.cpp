@@ -25,6 +25,7 @@
 
 // local includes
 #include "clipboard_blob_store.h"
+#include "clipboard_file_http.h"
 #include "clipboard_file_store.h"
 #include "config.h"
 #include "desktop_file_store.h"
@@ -83,11 +84,18 @@ namespace nvhttp {
       // Disabling TLS 1.0 and 1.1 (see RFC 8996)
       context.set_options(boost::asio::ssl::context::no_tlsv1);
       context.set_options(boost::asio::ssl::context::no_tlsv1_1);
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L && !defined(LIBRESSL_VERSION_NUMBER)
+      // Prefer hybrid TLS 1.3 while retaining the provider's legacy client groups.
+      if (SSL_CTX_set1_groups_list(context.native_handle(), "X25519MLKEM768/DEFAULT") != 1) {
+        BOOST_LOG(warning) << "Hybrid TLS group unavailable, retaining provider defaults"sv;
+        ERR_clear_error();
+      }
+#endif
       context.use_certificate_chain_file(certification_file);
       context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
     }
 
-    std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
+    std::function<int(SunshineHTTPS &)> verify;  ///< Verify and attach identity to the authenticated transport.
     std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;  ///< Handler used to return the pairing challenge when client verification fails.
 
   protected:
@@ -146,7 +154,7 @@ namespace nvhttp {
               return;
             }
             if (!ec) {
-              if (verify && !verify(session->connection->socket->native_handle())) {
+              if (verify && !verify(*session->connection->socket)) {
                 this->write(session, on_verify_failed);
               } else {
                 this->read(session);
@@ -211,10 +219,6 @@ namespace nvhttp {
 
   client_t client_root;  ///< In-memory representation of the paired-client database.
   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
-
-  // Set by TLS verify callback, read by launch/resume handler (single-threaded HTTPS server)
-  std::string last_verified_client_cert;  ///< Last client certificate accepted by the TLS verify callback.  // NOSONAR(cpp:S5421): intentionally mutable global
-  std::string last_verified_client_name;  ///< Friendly name of last client certificate accepted by the TLS verify callback. // NOSONAR(cpp:S5421): intentionally mutable global
 
   /**
    * @brief Case-insensitive map used for HTTP headers and query parameters.
@@ -486,8 +490,9 @@ namespace nvhttp {
    * @param host_audio Host audio.
    * @param args Arguments forwarded to the callable or parser.
    * @return Constructed launch session object.
+   * @param connection Authenticated transport of this specific request.
    */
-  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args) {
+  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args, const SunshineHTTPS &connection) {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
     launch_session->id = ++session_id_counter;
@@ -531,8 +536,8 @@ namespace nvhttp {
       launch_session->rtsp_iv_counter = 0;
     }
     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
-    launch_session->client_cert = last_verified_client_cert;
-    launch_session->client_name = last_verified_client_name;
+    launch_session->client_cert = connection.verified_cert;
+    launch_session->client_name = connection.verified_name;
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
     unsigned char raw_payload[8];
@@ -947,17 +952,7 @@ namespace nvhttp {
     BOOST_LOG(debug) << "METHOD :: "sv << request->method;
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
 
-    for (auto &[name, val] : request->header) {
-      BOOST_LOG(debug) << name << " -- " << val;
-    }
-
-    BOOST_LOG(debug) << " [--] "sv;
-
-    for (auto &[name, val] : request->parse_query_string()) {
-      BOOST_LOG(debug) << name << " -- " << val;
-    }
-
-    BOOST_LOG(debug) << " [--] "sv;
+    // Query parameters include session keys and pairing secrets. Log only the route.
   }
 
   /**
@@ -1418,7 +1413,8 @@ namespace nvhttp {
     }
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    auto launch_session = make_launch_session(host_audio, args);
+    auto launch_session = make_launch_session(host_audio, args, *request->transport());
+    launch_session->launch_peer = net::addr_to_normalized_string(request->remote_endpoint().address());
 
     if (rtsp_stream::session_count() == 0) {
       // The display should be restored in case something fails as there are no other sessions.
@@ -1476,7 +1472,12 @@ namespace nvhttp {
     );
     tree.put("root.gamesession", 1);
 
-    rtsp_stream::launch_session_raise(launch_session);
+    if (!rtsp_stream::launch_session_raise(launch_session)) {
+      tree.erase("root");
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another stream is connecting. Retry shortly.");
+      tree.put("root.gamesession", 0);
+    }
 
     // Stream was started successfully, we will revert the config when the app or session terminates
     revert_display_configuration = false;
@@ -1533,7 +1534,8 @@ namespace nvhttp {
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
-    const auto launch_session = make_launch_session(host_audio, args);
+    const auto launch_session = make_launch_session(host_audio, args, *request->transport());
+    launch_session->launch_peer = net::addr_to_normalized_string(request->remote_endpoint().address());
 
     if (no_active_sessions) {
       // We want to prepare display only if there are no active sessions at
@@ -1577,7 +1579,12 @@ namespace nvhttp {
     );
     tree.put("root.resume", 1);
 
-    rtsp_stream::launch_session_raise(launch_session);
+    if (!rtsp_stream::launch_session_raise(launch_session)) {
+      tree.erase("root");
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another stream is connecting. Retry shortly.");
+      tree.put("root.resume", 0);
+    }
   }
 
   /**
@@ -2152,51 +2159,66 @@ namespace nvhttp {
       response->write(SimpleWeb::StatusCode::success_ok, std::move(body), headers);
     }
 
-    void download_clipboard_file_chunk(resp_https_t response, req_https_t request) {
-      std::uint64_t origin_id {};
-      std::uint64_t file_index_u64 {};
-      std::uint64_t offset {};
-      std::uint64_t length {};
-      if (!validate_clipboard_origin(request, origin_id, true)) {
+    /** @brief Stream one local clipboard file over authenticated HTTPS with single-range support. */
+    void download_clipboard_file_content(resp_https_t response, req_https_t request, thread_pool_util::ThreadPool &workers) {
+      std::uint64_t origin {}, index {};
+      if (!validate_clipboard_origin(request, origin, true)) {
         write_clipboard_json(response, SimpleWeb::StatusCode::client_error_forbidden, R"({"error":"inactive_clipboard_session"})");
         return;
       }
-      (void) origin_id;
-
-      const auto query = request->parse_query_string();
-      const auto offset_position = query.find("offset");
-      const auto length_position = query.find("length");
-      if (request->path_match.size() < 3 || !parse_decimal_u64(request->path_match[2].str(), file_index_u64) || file_index_u64 > UINT32_MAX || offset_position == query.end() || !parse_decimal_u64(offset_position->second, offset) || length_position == query.end() || !parse_decimal_u64(length_position->second, length) || length == 0 || length > clipboard_file_store::max_chunk_bytes) {
-        write_clipboard_json(response, SimpleWeb::StatusCode::client_error_bad_request, R"({"error":"invalid_range"})");
+      if (request->path_match.size() != 3 || !parse_decimal_u64(request->path_match[2].str(), index) || index > UINT32_MAX) {
+        write_clipboard_json(response, SimpleWeb::StatusCode::client_error_bad_request, R"({"error":"invalid_file"})");
         return;
       }
-
-      auto result = clipboard_file_store::read_chunk(
-        request->path_match[1].str(),
-        origin_id,
-        static_cast<std::uint32_t>(file_index_u64),
-        offset,
-        static_cast<std::size_t>(length)
-      );
-      if (!result.ok) {
-        BOOST_LOG(warning)
-          << "Clipboard file chunk request failed for transfer "
-          << request->path_match[1].str()
-          << ": "
-          << result.error;
-        write_clipboard_json(response, result.error == "not_found" ? SimpleWeb::StatusCode::client_error_not_found : SimpleWeb::StatusCode::client_error_conflict, std::format(R"({{"error":"{}"}})", result.error));
-        return;
+      try {
+        const auto id = request->path_match[1].str();
+        auto reader = clipboard_file_store::open_file(id, origin, static_cast<std::uint32_t>(index), 0);
+        const auto size = reader->size();
+        const auto etag = std::format("\"{}:{}\"", id, index);
+        auto match = request->header.find("If-Match");
+        if (match != request->header.end() && match->second != etag && match->second != "*") {
+          write_clipboard_json(response, SimpleWeb::StatusCode::client_error_precondition_failed, R"({"error":"source_changed"})");
+          return;
+        }
+        clipboard_file_http::byte_range range;
+        try {
+          const auto header = request->header.find("Range");
+          const auto if_range = request->header.find("If-Range");
+          range = clipboard_file_http::parse_range(
+            header == request->header.end() || (if_range != request->header.end() && if_range->second != etag) ?
+              std::string_view {} :
+              std::string_view {header->second},
+            size
+          );
+        } catch (const std::invalid_argument &) {
+          response->write(SimpleWeb::StatusCode::client_error_range_not_satisfiable, {{"Content-Range", std::format("bytes */{}", size)}, {"Content-Length", "0"}});
+          return;
+        }
+        reader->seek(range.offset);
+        SimpleWeb::CaseInsensitiveMultimap headers {
+          {"Content-Type", "application/octet-stream"},
+          {"Content-Length", std::to_string(range.length)},
+          {"Accept-Ranges", "bytes"},
+          {"ETag", etag},
+          {"Cache-Control", "no-store, no-transform"},
+          {"X-Content-Type-Options", "nosniff"},
+          {"X-Clipboard-File-Size", std::to_string(size)}
+        };
+        if (range.partial) {
+          headers.emplace("Content-Range", std::format("bytes {}-{}/{}", range.offset, range.offset + range.length - 1, size));
+        }
+        response->write(range.partial ? SimpleWeb::StatusCode::success_partial_content : SimpleWeb::StatusCode::success_ok, headers);
+        clipboard_file_http::send_file(response, std::move(reader), range.length, [&workers](std::function<void()> task) {
+          workers.push(std::move(task));
+        });
+      } catch (const std::exception &error) {
+        BOOST_LOG(warning) << "Clipboard file open failed: " << error.what();
+        const std::string_view reason = error.what();
+        const auto status = reason == "stream_limit" ? SimpleWeb::StatusCode::server_error_service_unavailable :
+                            reason == "not_found"    ? SimpleWeb::StatusCode::client_error_not_found :
+                                                       SimpleWeb::StatusCode::client_error_conflict;
+        write_clipboard_json(response, status, R"({"error":"source_unavailable_or_changed"})");
       }
-
-      SimpleWeb::CaseInsensitiveMultimap headers;
-      headers.emplace("Content-Type", "application/octet-stream");
-      headers.emplace("Content-Length", std::to_string(result.bytes.size()));
-      headers.emplace("X-Clipboard-SHA256", digest_hex(result.sha256));
-      headers.emplace("X-Clipboard-Offset", std::to_string(offset));
-      headers.emplace("X-Content-Type-Options", "nosniff");
-      headers.emplace("Cache-Control", "no-store");
-      std::string body(reinterpret_cast<const char *>(result.bytes.data()), result.bytes.size());
-      response->write(SimpleWeb::StatusCode::success_ok, std::move(body), headers);
     }
 
     void begin_desktop_file_transfer(resp_https_t response, req_https_t request) {
@@ -2360,7 +2382,8 @@ namespace nvhttp {
     thread_pool_util::ThreadPool clipboard_file_workers {4};
 
     // Verify certificates after establishing connection
-    https_server.verify = [](SSL *ssl) {
+    https_server.verify = [](SunshineHTTPS &connection) {
+      auto *ssl = connection.native_handle();
       crypto::x509_t x509 {
 #if OPENSSL_VERSION_MAJOR >= 3
         SSL_get1_peer_certificate(ssl)
@@ -2399,8 +2422,12 @@ namespace nvhttp {
         return verified;
       }
 
-      last_verified_client_cert = pem;
-      last_verified_client_name = client_name;
+      connection.verified_cert = std::move(pem);
+      connection.verified_name = std::move(client_name);
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L && !defined(LIBRESSL_VERSION_NUMBER)
+      const auto group = SSL_get0_group_name(ssl);
+      BOOST_LOG(debug) << "GameStream TLS: " << SSL_get_version(ssl) << ", group=" << (group ? group : "unreported");
+#endif
       verified = 1;
 
       return verified;
@@ -2461,15 +2488,11 @@ namespace nvhttp {
           }
         );
       };
-    https_server.resource["^/api/v2/clipboard/files/([0-9a-f\\-]{36})/([0-9]+)$"]["GET"] =
+    https_server.resource["^/api/v2/clipboard/files/([0-9a-f\\-]{36})/([0-9]+)/content$"]["GET"] =
       [&clipboard_file_workers](auto response, auto request) {
         clipboard_file_workers.push(
-          [response = std::move(response),
-           request = std::move(request)]() {
-            download_clipboard_file_chunk(
-              std::move(response),
-              std::move(request)
-            );
+          [response = std::move(response), request = std::move(request), &clipboard_file_workers]() {
+            download_clipboard_file_content(std::move(response), std::move(request), clipboard_file_workers);
           }
         );
       };

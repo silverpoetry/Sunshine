@@ -36,6 +36,13 @@ namespace confighttp {
   // Main server start function
   void start();
 
+  /**
+   * @brief Authenticate and acknowledge a restart request before stopping the server.
+   * @param response HTTP response to flush before restarting.
+   * @param request Request providing authentication and CSRF protection.
+   */
+  void restart(const resp_https_t &response, const req_https_t &request);
+
   void print_req(const req_https_t &request);
   void send_response(const resp_https_t &response, const nlohmann::json &output_tree);
   void send_unauthorized(const resp_https_t &response, const req_https_t &request);
@@ -182,6 +189,11 @@ namespace confighttp {
   void resetPortalToken(const resp_https_t &response, const req_https_t &request);
 
 #ifdef SUNSHINE_TESTS
+  /**
+   * @brief Substitute the process restart action while testing the real HTTPS endpoint.
+   * @param action Test callback, or an empty function to restore the platform action.
+   */
+  void set_restart_action_for_testing(std::function<void()> action);
   using virtual_input_license_status_provider_t = std::function<lvh::LicenseResult()>;  ///< Test provider for current libvirtualhid license status.
   using portal_token_path_provider_t = std::function<std::filesystem::path()>;  ///< Test provider for the XDG Portal token path.
 

@@ -590,6 +590,7 @@ namespace stream {
 
     // All active sessions (including those still waiting for a peer to connect)
     sync_util::sync_t<std::vector<session_t *>> _sessions;  ///< Active sessions registered with the control server.
+    bool stopping = false;  ///< Whether control cleanup has begun; protected by the _sessions lock.
 
     // ENet peer to session mapping for sessions with a peer connected
     sync_util::sync_t<std::map<net::peer_t, session_t *>> _peer_to_session;  ///< Peer to session.
@@ -636,6 +637,10 @@ namespace stream {
     std::jthread videoThread;  ///< Video thread.
 
     std::chrono::steady_clock::time_point pingTimeout;  ///< Deadline for receiving the next client ping.
+    std::array<message_queue_t, 2> initial_ping_messages {
+      std::make_shared<message_queue_t::element_type>(30),
+      std::make_shared<message_queue_t::element_type>(30),
+    };  ///< Per-channel handshake queues, stopped immediately when the session is canceled.
 
     safe::shared_t<broadcast_ctx_t>::ptr_t broadcast_ref;  ///< Shared broadcast context retained while the session is active.
 
@@ -2329,6 +2334,7 @@ namespace stream {
       encrypted_payload;
 
     auto lg = server->_sessions.lock();
+    server->stopping = true;
     for (auto pos = std::begin(*server->_sessions); pos != std::end(*server->_sessions); ++pos) {
       auto session = *pos;
 
@@ -2342,7 +2348,7 @@ namespace stream {
         }
       }
 
-      session->shutdown_event->raise(true);
+      session::stop(*session);
       session->controlEnd.raise(true);
     }
 
@@ -3023,6 +3029,7 @@ namespace stream {
     }
 
     ctx.message_queue_queue = std::make_shared<message_queue_queue_t::element_type>(30);
+    ctx.control_server.stopping = false;
 
     ctx.video_thread = std::jthread {videoBroadcastThread, std::ref(ctx.video_sock)};
     ctx.audio_thread = std::jthread {audioBroadcastThread, std::ref(ctx.audio_sock)};
@@ -3082,7 +3089,7 @@ namespace stream {
    * @return Network operation status.
    */
   int recv_ping(session_t *session, decltype(broadcast)::ptr_t ref, socket_e type, std::string_view expected_payload, udp::endpoint &peer, std::chrono::milliseconds timeout) {
-    auto messages = std::make_shared<message_queue_t::element_type>(30);
+    auto messages = session->initial_ping_messages[type == socket_e::video ? 0 : 1];
     av_session_id_t session_id = std::string {expected_payload};
 
     // Only allow matches on the peer address for legacy clients
@@ -3104,11 +3111,11 @@ namespace stream {
     auto start_time = std::chrono::steady_clock::now();
     auto current_time = start_time;
 
-    while (current_time - start_time < config::stream.ping_timeout) {
+    while (current_time - start_time < timeout) {
       auto delta_time = current_time - start_time;
 
-      auto msg_opt = messages->pop(config::stream.ping_timeout - delta_time);
-      if (!msg_opt) {
+      auto msg_opt = messages->pop(timeout - delta_time);
+      if (!msg_opt || session->shutdown_event->peek()) {
         break;
       }
 
@@ -3130,7 +3137,9 @@ namespace stream {
       return 0;
     }
 
-    BOOST_LOG(error) << "Initial Ping Timeout"sv;
+    if (!session->shutdown_event->peek()) {
+      BOOST_LOG(error) << "Initial Ping Timeout"sv;
+    }
     return -1;
   }
 
@@ -3238,6 +3247,9 @@ namespace stream {
 
       unregister_clipboard_origin(session.control.clipboard_client_origin_id, session.control.clipboard_client_capabilities);
       session.shutdown_event->raise(true);
+      for (const auto &messages : session.initial_ping_messages) {
+        messages->stop();
+      }
     }
 
     /**
@@ -3295,8 +3307,10 @@ namespace stream {
      * @brief Start the audio, video, and control workers for a streaming session.
      */
     int start(session_t &session, const std::string &addr_string) {
-      session.input = input::alloc(session.mail, session.input_session_id);
-
+      session.state.store(state_e::STARTING, std::memory_order_release);
+      auto start_guard = util::fail_guard([&session]() {
+        session.state.store(state_e::STOPPED, std::memory_order_release);
+      });
       session.broadcast_ref = broadcast.ref();
       if (!session.broadcast_ref) {
         return -1;
@@ -3305,12 +3319,6 @@ namespace stream {
       session.control.expected_peer_address = addr_string;
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
 
-      // Insert this session into the session list
-      {
-        auto lg = session.broadcast_ref->control_server._sessions.lock();
-        session.broadcast_ref->control_server._sessions->push_back(&session);
-      }
-
       auto addr = boost::asio::ip::make_address(addr_string);
       session.video.peer.address(addr);
       session.video.peer.port(0);
@@ -3318,12 +3326,11 @@ namespace stream {
       session.audio.peer.address(addr);
       session.audio.peer.port(0);
 
+      session.input = input::alloc(session.mail, session.input_session_id);
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
 
       session.audioThread = std::jthread {audioThread, &session};
       session.videoThread = std::jthread {videoThread, &session};
-
-      session.state.store(state_e::RUNNING, std::memory_order_relaxed);
 
       // If this is the first session, invoke the platform callbacks
       if (++running_sessions == 1) {
@@ -3333,6 +3340,22 @@ namespace stream {
 #endif
       }
 
+      // Publish only fully initialized sessions. The control thread may stop a
+      // timed-out session while holding this list's lock, so RUNNING must be
+      // visible before releasing that lock (never wait for STARTING under it).
+      {
+        auto lg = session.broadcast_ref->control_server._sessions.lock();
+        session.state.store(state_e::RUNNING, std::memory_order_release);
+        if (session.broadcast_ref->control_server.stopping) {
+          // The control worker already finished its shutdown sweep. Complete
+          // this late session locally so join() cannot wait for a dead worker.
+          stop(session);
+          session.controlEnd.raise(true);
+        } else {
+          session.broadcast_ref->control_server._sessions->push_back(&session);
+        }
+      }
+      start_guard.disable();
       return 0;
     }
 

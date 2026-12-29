@@ -165,14 +165,16 @@ namespace rtsp_stream {
      */
     void read() {
       // Bound idle/partial requests, including the gap between reused messages.
-      const auto generation = ++read_generation;
-      read_deadline.expires_after(15s);
-      read_deadline.async_wait([weak = weak_from_this(), generation](const boost::system::error_code &ec) {
-        if (auto socket = weak.lock(); !ec && socket && socket->read_generation == generation) {
-          boost::system::error_code close_error;
-          socket->sock.close(close_error);
-        }
-      });
+      if (begin == msg_buf.data()) {
+        const auto generation = ++read_generation;
+        read_deadline.expires_after(15s);
+        read_deadline.async_wait([weak = weak_from_this(), generation](const boost::system::error_code &ec) {
+          if (auto socket = weak.lock(); !ec && socket && socket->read_generation == generation) {
+            boost::system::error_code close_error;
+            socket->sock.close(close_error);
+          }
+        });
+      }
       if (begin == std::end(msg_buf) || (session->rtsp_cipher && begin + sizeof(encrypted_rtsp_header_t) >= std::end(msg_buf))) {
         BOOST_LOG(error) << "RTSP: read(): Exceeded maximum rtsp packet size: "sv << msg_buf.size();
 
@@ -446,9 +448,11 @@ namespace rtsp_stream {
         socket->read();
       });
 
-      auto begin = std::max(socket->begin - 4, socket->begin);
-      auto buf_size = bytes + (begin - socket->begin);
-      auto end = begin + buf_size;
+      // The header terminator may straddle two TCP reads. Keep the end anchored
+      // to the actual bytes read, and never form a pointer before the buffer.
+      auto begin = socket->begin - std::min<std::ptrdiff_t>(3, socket->begin - socket->msg_buf.data());
+      auto end = socket->begin + bytes;
+      auto buf_size = end - begin;
 
       constexpr auto needle = "\r\n\r\n"sv;
 
@@ -482,7 +486,10 @@ namespace rtsp_stream {
       const bool final_frame = connection_lifetime.reusing() && session->rtsp_cipher.has_value() &&
                                std::string_view {req->message.request.command} == "PLAY";
       const auto keep_open = connection_lifetime.continue_after(
-        session->rtsp_cipher.has_value(), req->message.request.command, version ? version : "");
+        session->rtsp_cipher.has_value(),
+        req->message.request.command,
+        version ? version : ""
+      );
       handle_data_fn(sock, *session, std::move(req));
       if (keep_open && sock.is_open()) {
         begin = msg_buf.data();
@@ -598,7 +605,6 @@ namespace rtsp_stream {
       } else {
         cmd_not_found(sock, session, std::move(req));
       }
-
     }
 
     /**
@@ -675,11 +681,17 @@ namespace rtsp_stream {
      *       the session will be discarded.
      * @param launch_session Streaming session information.
      */
-    void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
       std::lock_guard lock {launch_mutex};
-      // If a launch event is still pending, don't overwrite it.
-      if (launch_event.view(0s)) {
-        return;
+      if (const auto pending = launch_event.view(0s)) {
+        // An abandoned pre-ANNOUNCE handshake may be superseded only by the
+        // same authenticated client. Never acknowledge another client's key.
+        if (pending->announced.load() || pending->client_cert.empty() || pending->client_cert != launch_session->client_cert ||
+            pending->launch_peer != launch_session->launch_peer || pending->unique_id != launch_session->unique_id) {
+          return false;
+        }
+        pending->canceled.store(true);
+        launch_event.pop(0s);
       }
 
       // Raise the new launch session to prepare for the RTSP handshake
@@ -705,6 +717,18 @@ namespace rtsp_stream {
           }
         });
       });
+      return true;
+    }
+
+    /**
+     * @brief Claim an active launch once, serialized with replacement and cancellation.
+     * @param session Launch authenticated by the RTSP handshake.
+     * @return True when this ANNOUNCE may start streaming workers.
+     */
+    bool claim(launch_session_t &session) {
+      std::lock_guard lock {launch_mutex};
+      const auto pending = launch_event.view(0s);
+      return pending.get() == &session && !session.canceled.load() && !session.announced.exchange(true);
     }
 
     /**
@@ -796,22 +820,24 @@ namespace rtsp_stream {
     }
 
     /**
-     * @brief Removes the provided session from the set of sessions.
-     * @param session The session to remove.
+     * @brief Start and publish a session atomically with respect to cancellation.
+     * @param session Session whose workers have not started yet.
+     * @param launch Pending launch associated with this socket.
+     * @param address Remote client address.
+     * @return True when the session was successfully published.
      */
-    void remove(const std::shared_ptr<stream::session_t> &session) {
+    bool start_session(const std::shared_ptr<stream::session_t> &session, launch_session_t &launch, const std::string &address) {
       auto lg = _session_slots.lock();
-      _session_slots->erase(session);
-    }
-
-    /**
-     * @brief Inserts the provided session into the set of sessions.
-     * @param session The session to insert.
-     */
-    void insert(const std::shared_ptr<stream::session_t> &session) {
-      auto lg = _session_slots.lock();
+      if (!claim(launch)) {
+        return false;
+      }
+      if (stream::session::start(*session, address)) {
+        session_clear(launch.id);
+        return false;
+      }
       _session_slots->emplace(session);
       BOOST_LOG(info) << "New streaming session started [active sessions: "sv << _session_slots->size() << ']';
+      return true;
     }
 
     /**
@@ -940,8 +966,8 @@ namespace rtsp_stream {
   /**
    * @brief Queue a launch session until the RTSP client connects.
    */
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
-    server.session_raise(std::move(launch_session));
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    return server.session_raise(std::move(launch_session));
   }
 
   void launch_session_clear(uint32_t launch_session_id) {
@@ -1531,12 +1557,9 @@ namespace rtsp_stream {
     }
 
     auto stream_session = stream::session::alloc(config, session);
-    server->insert(stream_session);
-
-    if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
+    if (!server->start_session(stream_session, session, sock.remote_endpoint().address().to_string())) {
       BOOST_LOG(error) << "Failed to start a streaming session"sv;
 
-      server->remove(stream_session);
       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
       return;
     }

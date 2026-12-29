@@ -8,6 +8,7 @@
 
 // standard includes
 #include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <thread>
 #include <vector>
@@ -17,6 +18,95 @@
 #include <src/nvhttp.h>
 
 namespace fs = std::filesystem;
+
+TEST_F(BaseTest, GameStreamTlsDestructionDoesNotWaitForPeerCloseNotify) {
+  namespace asio = boost::asio;
+  using tcp = asio::ip::tcp;
+  const auto credentials = crypto::gen_creds("TLS teardown regression", 2048);
+  asio::io_context server_io;
+  asio::ssl::context server_context {asio::ssl::context::tls_server};
+  server_context.use_certificate_chain(asio::buffer(credentials.x509));
+  server_context.use_private_key(asio::buffer(credentials.pkey), asio::ssl::context::pem);
+  tcp::acceptor acceptor {server_io, {asio::ip::address_v4::loopback(), 0}};
+  const auto endpoint = acceptor.local_endpoint();
+  std::mutex mutex;
+  std::condition_variable finished;
+  bool destroyed = false;
+  boost::system::error_code peer_error;
+  std::jthread peer {[&]() {
+    asio::io_context peer_io;
+    asio::ssl::context peer_context {asio::ssl::context::tls_client};
+    asio::ssl::stream<tcp::socket> socket {peer_io, peer_context};
+    socket.next_layer().connect(endpoint, peer_error);
+    if (!peer_error) {
+      socket.handshake(asio::ssl::stream_base::client, peer_error);
+    }
+    // Deliberately never read or acknowledge the server's TLS close_notify.
+    // An independent deadline releases the old blocking destructor, allowing
+    // this regression to fail instead of hanging the entire test executable.
+    std::unique_lock lock {mutex};
+    finished.wait_for(lock, std::chrono::seconds {2}, [&]() { return destroyed; });
+    boost::system::error_code ignored;
+    socket.next_layer().close(ignored);
+  }};
+  auto server = std::make_unique<nvhttp::SunshineHTTPS>(server_io, server_context);
+  acceptor.accept(server->lowest_layer());
+  server->handshake(asio::ssl::stream_base::server);
+  bool next_handler_ran = false;
+  asio::post(server_io, [&]() { server.reset(); });
+  asio::post(server_io, [&]() { next_handler_ran = true; });
+  const auto started = std::chrono::steady_clock::now();
+  server_io.run();
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  {
+    std::lock_guard lock {mutex};
+    destroyed = true;
+  }
+  finished.notify_one();
+  peer.join();
+  EXPECT_FALSE(peer_error);
+  EXPECT_TRUE(next_handler_ran);
+  EXPECT_LT(elapsed, std::chrono::milliseconds {750});
+}
+
+TEST_F(BaseTest, GameStreamTlsDestructionEmitsCloseNotify) {
+  namespace asio = boost::asio;
+  using tcp = asio::ip::tcp;
+  const auto credentials = crypto::gen_creds("TLS close notification regression", 2048);
+  asio::io_context server_io;
+  asio::ssl::context server_context {asio::ssl::context::tls_server};
+  server_context.use_certificate_chain(asio::buffer(credentials.x509));
+  server_context.use_private_key(asio::buffer(credentials.pkey), asio::ssl::context::pem);
+  tcp::acceptor acceptor {server_io, {asio::ip::address_v4::loopback(), 0}};
+  const auto endpoint = acceptor.local_endpoint();
+  boost::system::error_code peer_error;
+  std::jthread peer {[&]() {
+    asio::io_context peer_io;
+    asio::ssl::context peer_context {asio::ssl::context::tls_client};
+    asio::ssl::stream<tcp::socket> socket {peer_io, peer_context};
+    socket.next_layer().connect(endpoint, peer_error);
+    if (!peer_error) {
+      socket.handshake(asio::ssl::stream_base::client, peer_error);
+    }
+    if (!peer_error) {
+      char byte;
+      socket.read_some(asio::buffer(&byte, 1), peer_error);
+    }
+  }};
+  auto server = std::make_unique<nvhttp::SunshineHTTPS>(server_io, server_context);
+  acceptor.accept(server->lowest_layer());
+  server->handshake(asio::ssl::stream_base::server);
+  server.reset();
+  peer.join();
+  EXPECT_EQ(peer_error, asio::error::eof);
+}
+
+TEST_F(BaseTest, GameStreamTlsDestructionHandlesUnconnectedSocket) {
+  boost::asio::io_context io;
+  boost::asio::ssl::context context {boost::asio::ssl::context::tls_server};
+  auto socket = std::make_unique<nvhttp::SunshineHTTPS>(io, context);
+  EXPECT_NO_THROW(socket.reset());
+}
 
 /**
  * @brief Isolate paired-client authorization tests from the user's Sunshine state.
