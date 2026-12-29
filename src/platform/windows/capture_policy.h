@@ -5,6 +5,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string_view>
@@ -47,6 +48,16 @@ namespace platf::dxgi {
    * @return WGC on the default desktop, otherwise Desktop Duplication.
    */
   capture_backend_e capture_backend_for_desktop(input_desktop_e desktop);
+
+  /**
+   * @brief Rank automatically selected encoding adapters independently of outputs.
+   * @param encoder Requested encoder, or empty for automatic selection.
+   * @param vendor PCI vendor ID reported by DXGI.
+   * @param dedicated_memory Dedicated GPU memory in bytes.
+   * @param software Whether DXGI identifies a software adapter.
+   * @return Negative for incompatible adapters; larger ranks prefer discrete GPUs.
+   */
+  int hybrid_adapter_rank(std::string_view encoder, std::uint32_t vendor, std::uint64_t dedicated_memory, bool software);
 
   /**
    * @brief Request capture reinitialization when the input desktop changes backend.

@@ -778,6 +778,7 @@ namespace config {
 
     {},  // capture
     true,  // wgc_secure_desktop_fallback
+    true,  // hybrid_gpu_encoding
     {},  // encoder
     {},  // adapter_name
     {},  // output_name
@@ -1701,6 +1702,7 @@ namespace config {
 
     string_f(vars, "capture", video.capture);
     bool_f(vars, "wgc_secure_desktop_fallback", video.wgc_secure_desktop_fallback);
+    bool_f(vars, "hybrid_gpu_encoding", video.hybrid_gpu_encoding);
     string_f(vars, "encoder", video.encoder);
     string_f(vars, "adapter_name", video.adapter_name);
     string_f(vars, "output_name", video.output_name);

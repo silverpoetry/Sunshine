@@ -8,29 +8,29 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <d3d11_4.h>
+#include <dispatcherqueue.h>
+#include <dxgi1_6.h>
 #include <mutex>
+#include <sddl.h>
+#include <shellapi.h>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
-
-#include <d3d11_4.h>
-#include <dispatcherqueue.h>
-#include <dxgi1_6.h>
-#include <shellapi.h>
 #include <Windows.h>
-#include <sddl.h>
 
 // Gross hack to work around MINGW-packages#22160
 #define ____FIReference_1_boolean_INTERFACE_DEFINED__
+
+#include "src/platform/windows/adapter_luid.h"
+#include "src/platform/windows/wgc_helper_ipc.h"
 
 #include <Windows.Graphics.Capture.Interop.h>
 #include <winrt/windows.foundation.h>
 #include <winrt/windows.foundation.metadata.h>
 #include <winrt/windows.graphics.capture.h>
 #include <winrt/windows.graphics.directx.direct3d11.h>
-
-#include "src/platform/windows/wgc_helper_ipc.h"
 
 namespace winrt {
   using namespace Windows::Foundation;
@@ -84,8 +84,10 @@ namespace {
     HANDLE handle {};
 
     handle_guard() = default;
+
     explicit handle_guard(HANDLE handle):
         handle {handle} {}
+
     ~handle_guard() {
       reset();
     }
@@ -171,7 +173,22 @@ namespace {
     return write_exact(pipe, &message, sizeof(message));
   }
 
-  bool make_device(com_ptr<ID3D11Device> &device, com_ptr<ID3D11DeviceContext> &context) {
+  /**
+   * @brief Create the helper device on the exact adapter selected by Sunshine.
+   * @param luid Parent-selected adapter LUID; never fall back to a default GPU.
+   * @param device Created capture device.
+   * @param context Created immediate device context.
+   * @return True when the requested adapter and device are available.
+   */
+  bool make_device(const LUID &luid, com_ptr<ID3D11Device> &device, com_ptr<ID3D11DeviceContext> &context) {
+    com_ptr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_IDXGIFactory1, factory.put_void()))) {
+      return false;
+    }
+    auto adapter = platf::dxgi::find_adapter_by_luid(factory.get(), luid);
+    if (!adapter) {
+      return false;
+    }
     D3D_FEATURE_LEVEL feature_levels[] {
       D3D_FEATURE_LEVEL_11_1,
       D3D_FEATURE_LEVEL_11_0,
@@ -180,8 +197,8 @@ namespace {
     };
     D3D_FEATURE_LEVEL feature_level {};
     return SUCCEEDED(D3D11CreateDevice(
-      nullptr,
-      D3D_DRIVER_TYPE_HARDWARE,
+      adapter.get(),
+      D3D_DRIVER_TYPE_UNKNOWN,
       nullptr,
       D3D11_CREATE_DEVICE_BGRA_SUPPORT,
       feature_levels,
@@ -329,7 +346,7 @@ namespace {
       } catch (...) {
       }
 
-      if (!init_dispatcher() || !make_device(device, context)) {
+      if (!init_dispatcher() || !make_device(message.adapter_luid, device, context)) {
         return !coremessaging_module ? ipc::error_code::dispatcher : ipc::error_code::d3d_device;
       }
       if (FAILED(device->QueryInterface(IID_ID3D11Device1, device1.put_void()))) {
@@ -895,8 +912,10 @@ int main() {
   if (!argv) {
     return ERROR_INVALID_PARAMETER;
   }
+
   struct argv_guard_t {
     LPWSTR *argv;
+
     ~argv_guard_t() {
       LocalFree(argv);
     }

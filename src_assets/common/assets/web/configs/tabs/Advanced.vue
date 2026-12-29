@@ -96,6 +96,15 @@ const config = ref(props.config)
               default="true"
     ></Checkbox>
 
+    <!-- Independent capture and encoding adapters on hybrid Windows laptops -->
+    <Checkbox v-if="platform === 'windows'"
+              class="mb-3"
+              id="hybrid_gpu_encoding"
+              locale-prefix="config"
+              v-model="config.hybrid_gpu_encoding"
+              default="true"
+    ></Checkbox>
+
     <!-- Encoder -->
     <div class="mb-3">
       <label for="encoder" class="form-label">{{ $t('config.encoder') }}</label>

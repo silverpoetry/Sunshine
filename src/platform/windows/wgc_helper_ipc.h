@@ -5,16 +5,15 @@
 #pragma once
 
 #include <cstdint>
-
 #include <d3d11.h>
 
 namespace platf::dxgi::wgc_helper {
   constexpr std::uint32_t protocol_magic = 0x57474348;  // WGCH
-  constexpr std::uint32_t protocol_version = 1;
+  constexpr std::uint32_t protocol_version = 2;
   constexpr std::uint32_t max_name_chars = 128;
   constexpr std::uint32_t max_display_name_chars = 32;
 
-  enum class message_type: std::uint32_t {
+  enum class message_type : std::uint32_t {
     init = 1,
     frame = 2,
     cursor = 3,
@@ -25,7 +24,7 @@ namespace platf::dxgi::wgc_helper {
     no_frame = 8,
   };
 
-  enum class error_code: std::uint32_t {
+  enum class error_code : std::uint32_t {
     generic = 1,
     winrt_init = 2,
     dispatcher = 3,
@@ -53,6 +52,7 @@ namespace platf::dxgi::wgc_helper {
     wchar_t display_name[max_display_name_chars];
     DXGI_FORMAT format;
     bool cursor_visible;
+    LUID adapter_luid;  ///< Exact adapter selected by Sunshine for WGC capture and encoding.
   };
 
   struct cursor_message {

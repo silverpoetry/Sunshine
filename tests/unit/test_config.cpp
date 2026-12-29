@@ -14,6 +14,7 @@
 // local includes
 #include <src/config.h>
 #include <src/file_handler.h>
+#include <src/utility.h>
 
 using namespace std::literals;
 
@@ -127,6 +128,32 @@ TEST_F(ConfigPersistenceTest, SelectsAllDriversOnlyForLicensedUsersWithoutAPrefe
 
 TEST(VideoConfigDefaultsTest, WgcSecureDesktopFallbackIsEnabled) {
   EXPECT_TRUE(config::video.wgc_secure_desktop_fallback);
+  EXPECT_TRUE(config::video.hybrid_gpu_encoding);
+}
+
+TEST(VideoConfigDefaultsTest, HybridCompatibilityCanBeExplicitlyDisabledAndEnabled) {
+  const auto previous = config::video;
+  const auto previous_audio = config::audio;
+  const auto previous_stream = config::stream;
+  const auto previous_nvhttp = config::nvhttp;
+  const auto previous_input = config::input;
+  const auto previous_sunshine = config::sunshine;
+  const auto previous_modified = config::modified_config_settings;
+  auto restore = util::fail_guard([&]() {
+    config::video = previous;
+    config::audio = previous_audio;
+    config::stream = previous_stream;
+    config::nvhttp = previous_nvhttp;
+    config::input = previous_input;
+    config::sunshine = previous_sunshine;
+    config::modified_config_settings = previous_modified;
+  });
+  // Config application expects an apps file; use a read-only source fixture.
+  config::stream.file_apps = SUNSHINE_SOURCE_DIR "/tests/unit/test_config.cpp";
+  config::apply_config_for_test("hybrid_gpu_encoding = disabled\n");
+  EXPECT_FALSE(config::video.hybrid_gpu_encoding);
+  config::apply_config_for_test("hybrid_gpu_encoding = enabled\n");
+  EXPECT_TRUE(config::video.hybrid_gpu_encoding);
 }
 
 TEST(InputConfigDefaultsTest, NativeInputFeaturesAreEnabled) {

@@ -554,6 +554,15 @@ namespace platf::dxgi {
     wcsncpy_s(message.display_name, output_desc.DeviceName, _TRUNCATE);
     message.format = config.dynamicRange ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     message.cursor_visible = !config.nativeCursor;
+    DXGI_ADAPTER_DESC1 encoder_desc {};
+    const HRESULT adapter_status = display->adapter->GetDesc1(&encoder_desc);
+    if (FAILED(adapter_status)) {
+      BOOST_LOG(error) << "WGC helper adapter query failed [0x"sv << util::hex(adapter_status).to_string_view() << ']';
+      stop_helper();
+      return -1;
+    }
+    message.adapter_luid = encoder_desc.AdapterLuid;
+    BOOST_LOG(info) << "WGC helper requested adapter LUID " << encoder_desc.AdapterLuid.HighPart << ':' << encoder_desc.AdapterLuid.LowPart;
     helper_cursor_visible = message.cursor_visible;
 
     if (!write_exact(helper_pipe, &message, sizeof(message))) {
@@ -732,16 +741,25 @@ namespace platf::dxgi {
             FALSE,
             DUPLICATE_SAME_ACCESS
           )) {
+        BOOST_LOG(error) << "WGC DuplicateHandle failed [0x"sv << util::hex(GetLastError()).to_string_view() << ']';
         return false;
       }
       helper_remote_texture_handle = reinterpret_cast<HANDLE>(message.shared_handle);
 
       winrt::com_ptr<ID3D11Device1> device1;
       winrt::com_ptr<ID3D11Resource> resource;
-      if (!helper_device ||
-          FAILED(helper_device->QueryInterface(IID_ID3D11Device1, device1.put_void())) ||
-          FAILED(device1->OpenSharedResource1(duplicated_handle, IID_ID3D11Resource, resource.put_void())) ||
-          FAILED(resource->QueryInterface(IID_ID3D11Texture2D, (void **) &helper_texture))) {
+      HRESULT shared_status = helper_device ? helper_device->QueryInterface(IID_ID3D11Device1, device1.put_void()) : E_POINTER;
+      if (SUCCEEDED(shared_status)) {
+        shared_status = device1->OpenSharedResource1(duplicated_handle, IID_ID3D11Resource, resource.put_void());
+        if (FAILED(shared_status)) {
+          BOOST_LOG(error) << "WGC OpenSharedResource1 failed [0x"sv << util::hex(shared_status).to_string_view() << ']';
+        }
+      }
+      if (SUCCEEDED(shared_status)) {
+        shared_status = resource->QueryInterface(IID_ID3D11Texture2D, (void **) &helper_texture);
+      }
+      if (FAILED(shared_status)) {
+        BOOST_LOG(error) << "WGC shared texture interface failed [0x"sv << util::hex(shared_status).to_string_view() << ']';
         CloseHandle(duplicated_handle);
         return false;
       }
@@ -775,6 +793,10 @@ namespace platf::dxgi {
           return capture_e::timeout;
         case pipe_read_e::error:
           return capture_e::error;
+      }
+      if (header.magic != helper_ipc::protocol_magic || header.version != helper_ipc::protocol_version) {
+        BOOST_LOG(error) << "WGC helper protocol mismatch; reinstall matching Sunshine and helper binaries";
+        return capture_e::error;
       }
 
       if (header.type == helper_ipc::message_type::no_frame && header.size == sizeof(helper_ipc::no_frame_message)) {
@@ -825,9 +847,11 @@ namespace platf::dxgi {
       }
       const HRESULT acquire_status = helper_mutex->AcquireSync(1, 1000);
       if (acquire_status == WAIT_TIMEOUT || acquire_status == HRESULT_FROM_WIN32(WAIT_TIMEOUT)) {
+        BOOST_LOG(debug) << "WGC AcquireSync timed out [0x"sv << util::hex(acquire_status).to_string_view() << ']';
         return capture_e::timeout;
       }
-      if (FAILED(acquire_status)) {
+      if (acquire_status != S_OK) {
+        BOOST_LOG(error) << "WGC AcquireSync failed [0x"sv << util::hex(acquire_status).to_string_view() << ']';
         return capture_e::error;
       }
       const auto acquired_qpc = static_cast<std::uint64_t>(qpc_counter());

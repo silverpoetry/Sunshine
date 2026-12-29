@@ -135,6 +135,7 @@ namespace config {
 
     std::string capture;  ///< Capture backend name selected by configuration.
     bool wgc_secure_desktop_fallback;  ///< Temporarily use Desktop Duplication when WGC cannot access the input desktop.
+    bool hybrid_gpu_encoding;  ///< Select capture and encoding GPUs independently on hybrid Windows systems.
     std::string encoder;  ///< Encoder backend name selected by configuration.
     std::string adapter_name;  ///< Display adapter name selected in configuration.
     std::string output_name;  ///< Display output name selected in configuration.

@@ -77,6 +77,8 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/capture_policy.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/capture_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/gpu_frame_bridge.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/gpu_frame_bridge.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_base.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_vram.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_ram.cpp"

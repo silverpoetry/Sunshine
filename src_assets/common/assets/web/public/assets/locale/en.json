@@ -171,6 +171,8 @@
     "capture": "Force a Specific Capture Method",
     "capture_desc": "On automatic mode Sunshine will use the first one that works. NvFBC requires patched nvidia drivers.",
     "wgc_secure_desktop_fallback": "Automatically Handle Secure Desktops (WGC)",
+    "hybrid_gpu_encoding": "Hybrid Laptop: Encode the Internal Display on the Discrete GPU",
+    "hybrid_gpu_encoding_desc": "Allow the display to remain on its integrated GPU while encoding on the selected GPU. Supports Windows.Graphics.Capture and Desktop Duplication, including UAC capture when Sunshine runs as the LocalSystem service. Turn off to require capture and encoding on the display's GPU.",
     "wgc_secure_desktop_fallback_desc": "Temporarily switch WGC to DirectX Desktop Duplication for UAC prompts, sign-in and other system desktops, then restore WGC on the normal desktop. Requires Sunshine to run as the LocalSystem service to capture secure desktops. Only applies when Windows.Graphics.Capture is selected.",
     "category_advanced": "Advanced",
     "category_amd_amf_encoder": "AMD AMF Encoder",

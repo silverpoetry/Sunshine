@@ -9,7 +9,6 @@
 
 // platform includes
 #include <chrono>
-
 #include <d3d11.h>
 #include <d3d11_4.h>
 #include <d3dcommon.h>
@@ -22,6 +21,7 @@
 
 // local includes
 #include "capture_policy.h"
+#include "gpu_frame_bridge.h"
 #include "src/platform/common.h"
 #include "src/utility.h"
 #include "src/video.h"
@@ -321,9 +321,11 @@ namespace platf::dxgi {
     std::optional<capture_switch_t> capture_switch;  ///< Desktop monitor for explicitly enabled WGC fallback.
 
     factory1_t factory;  ///< DXGI factory used to enumerate adapters and outputs.
-    adapter_t adapter;  ///< DXGI adapter containing the selected output.
+    adapter_t adapter;  ///< DXGI adapter selected for frame processing and encoding.
+    adapter_t capture_adapter;  ///< Physical adapter owning the selected display output.
     output_t output;  ///< DXGI output duplicated for capture.
-    device_t device;  ///< D3D11 device used for desktop duplication capture.
+    device_t device;  ///< D3D11 device used for frame processing and encoding.
+    device_t capture_device;  ///< Separate DDA device when the output belongs to another GPU.
     device_ctx_t device_ctx;  ///< D3D11 device context used for copy and render operations.
     DXGI_RATIONAL display_refresh_rate;  ///< Display refresh rate.
     int display_refresh_rate_rounded;  ///< Display refresh rate rounded.
@@ -595,6 +597,8 @@ namespace platf::dxgi {
   class duplication_t {
   public:
     dup_t dup;  ///< Desktop Duplication capture session.
+    display_base_t *display {};  ///< Owning display, which outlives this duplicator.
+    gpu_frame_bridge_t bridge;  ///< Capture-thread staging bridge for cross-adapter DDA.
     bool has_frame {};  ///< Whether a frame is currently held by the duplication object.
     std::chrono::steady_clock::time_point last_protected_content_warning_time {};  ///< Last protected content warning time.
 

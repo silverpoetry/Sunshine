@@ -30,7 +30,7 @@ typedef long NTSTATUS;
 /**
  * @brief Enumerates supported d3 DKMT GPU PREFERENCE QUERY STATE options.
  */
-typedef enum _D3DKMT_GPU_PREFERENCE_QUERY_STATE : DWORD {
+typedef enum _D3DKMT_GPU_PREFERENCE_QUERY_STATE: DWORD {
   D3DKMT_GPU_PREFERENCE_STATE_UNINITIALIZED,  ///< The GPU preference isn't initialized.
   D3DKMT_GPU_PREFERENCE_STATE_HIGH_PERFORMANCE,  ///< The highest performing GPU is preferred.
   D3DKMT_GPU_PREFERENCE_STATE_MINIMUM_POWER,  ///< The minimum-powered GPU is preferred.
@@ -60,6 +60,8 @@ namespace platf::dxgi {
    */
   int duplication_t::init(display_base_t *display, const ::video::config_t &config) {
     HRESULT status;
+    this->display = display;
+    auto capture_device = display->capture_device ? display->capture_device.get() : display->device.get();
 
     // Capture format will be determined from the first call to AcquireNextFrame()
     display->capture_format = DXGI_FORMAT_UNKNOWN;
@@ -82,7 +84,7 @@ namespace platf::dxgi {
           // Ensure we can duplicate the current display
           syncThreadDesktop();
 
-          status = output5->DuplicateOutput1((IUnknown *) display->device.get(), 0, supported_formats.size(), supported_formats.data(), &dup);
+          status = output5->DuplicateOutput1((IUnknown *) capture_device, 0, supported_formats.size(), supported_formats.data(), &dup);
           if (SUCCEEDED(status)) {
             break;
           }
@@ -110,7 +112,7 @@ namespace platf::dxgi {
           // Ensure we can duplicate the current display
           syncThreadDesktop();
 
-          status = output1->DuplicateOutput((IUnknown *) display->device.get(), &dup);
+          status = output1->DuplicateOutput((IUnknown *) capture_device, &dup);
           if (SUCCEEDED(status)) {
             break;
           }
@@ -163,6 +165,24 @@ namespace platf::dxgi {
         }
 
         has_frame = true;
+        if (display && display->capture_device) {
+          texture2d_t source;
+          status = (*res_p)->QueryInterface(IID_ID3D11Texture2D, (void **) &source);
+          texture2d_t uploaded;
+          if (SUCCEEDED(status)) {
+            status = bridge.copy(source.get(), display->device.get(), &uploaded);
+          }
+          resource_t uploaded_resource;
+          if (SUCCEEDED(status)) {
+            status = uploaded->QueryInterface(IID_IDXGIResource, (void **) &uploaded_resource);
+          }
+          if (FAILED(status)) {
+            BOOST_LOG(warning) << "Cross-GPU DDA staging transfer failed [0x"sv << util::hex(status).to_string_view() << ']';
+            return capture_e::reinit;
+          }
+          (*res_p)->Release();
+          *res_p = uploaded_resource.release();
+        }
         return capture_e::ok;
       case DXGI_ERROR_WAIT_TIMEOUT:
         return capture_e::timeout;
@@ -350,6 +370,10 @@ namespace platf::dxgi {
       if (status == capture_e::error && capture_backend_changed(true)) {
         return capture_e::reinit;
       }
+      if (status == capture_e::error && config::video.hybrid_gpu_encoding && (capture_switch || capture_device)) {
+        BOOST_LOG(warning) << "Hybrid capture temporarily unavailable; keeping the session and retrying capture";
+        return capture_e::reinit;
+      }
 
       switch (status) {
         case platf::capture_e::reinit:
@@ -374,6 +398,9 @@ namespace platf::dxgi {
       status = release_snapshot();
       if (status != platf::capture_e::ok) {
         if (status == capture_e::error && capture_backend_changed(true)) {
+          return capture_e::reinit;
+        }
+        if (status == capture_e::error && config::video.hybrid_gpu_encoding && (capture_switch || capture_device)) {
           return capture_e::reinit;
         }
         return status;
@@ -477,7 +504,7 @@ namespace platf::dxgi {
   }
 
   int display_base_t::init(const ::video::config_t &config, const std::string &display_name, bool validate_dxgi_duplication) {
-    std::once_flag windows_cpp_once_flag;
+    static std::once_flag windows_cpp_once_flag;
 
     std::call_once(windows_cpp_once_flag, []() {
       DECLARE_HANDLE(DPI_AWARENESS_CONTEXT);
@@ -523,7 +550,7 @@ namespace platf::dxgi {
         DXGI_ADAPTER_DESC1 adapter_desc;
         adapter_tmp->GetDesc1(&adapter_desc);
 
-        if (!adapter_name.empty() && adapter_desc.Description != adapter_name) {
+        if (!config::video.hybrid_gpu_encoding && !adapter_name.empty() && adapter_desc.Description != adapter_name) {
           return true;
         }
 
@@ -594,6 +621,42 @@ namespace platf::dxgi {
       return -1;
     }
 
+    // Output enumeration always describes physical ownership. The process-wide
+    // anti-reparenting hook remains installed for WGC and DDA alike.
+    capture_adapter.reset(adapter.get());
+    capture_adapter->AddRef();
+    if (config::video.hybrid_gpu_encoding) {
+      adapter_t selected;
+      int best_rank = -1;
+      for (UINT index = 0;; ++index) {
+        adapter_t candidate;
+        if (FAILED(factory->EnumAdapters1(index, &candidate))) {
+          break;
+        }
+        DXGI_ADAPTER_DESC1 desc {};
+        if (FAILED(candidate->GetDesc1(&desc))) {
+          continue;
+        }
+        if (!adapter_name.empty()) {
+          if (desc.Description == adapter_name) {
+            selected = std::move(candidate);
+            break;
+          }
+          continue;
+        }
+        const int rank = hybrid_adapter_rank(config::video.encoder, desc.VendorId, desc.DedicatedVideoMemory, (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0);
+        if (rank > best_rank) {
+          best_rank = rank;
+          selected = std::move(candidate);
+        }
+      }
+      if (!selected) {
+        BOOST_LOG(error) << "Failed to locate the requested encoding adapter";
+        return -1;
+      }
+      adapter = std::move(selected);
+    }
+
     D3D_FEATURE_LEVEL featureLevels[] {
       D3D_FEATURE_LEVEL_11_1,
       D3D_FEATURE_LEVEL_11_0,
@@ -630,6 +693,24 @@ namespace platf::dxgi {
       BOOST_LOG(error) << "Failed to create D3D11 device [0x"sv << util::hex(status).to_string_view() << ']';
 
       return -1;
+    }
+
+    DXGI_ADAPTER_DESC1 capture_desc {};
+    DXGI_ADAPTER_DESC1 encode_desc {};
+    capture_adapter->GetDesc1(&capture_desc);
+    adapter->GetDesc1(&encode_desc);
+    BOOST_LOG(info) << "Display-owner adapter: " << utf_utils::to_utf8(capture_desc.Description)
+                    << " LUID " << capture_desc.AdapterLuid.HighPart << ':' << capture_desc.AdapterLuid.LowPart;
+    BOOST_LOG(info) << "Encoding adapter: " << utf_utils::to_utf8(encode_desc.Description)
+                    << " LUID " << encode_desc.AdapterLuid.HighPart << ':' << encode_desc.AdapterLuid.LowPart;
+    if (validate_dxgi_duplication &&
+        (capture_desc.AdapterLuid.HighPart != encode_desc.AdapterLuid.HighPart || capture_desc.AdapterLuid.LowPart != encode_desc.AdapterLuid.LowPart)) {
+      status = D3D11CreateDevice(capture_adapter.get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_FLAGS, featureLevels, std::size(featureLevels), D3D11_SDK_VERSION, &capture_device, nullptr, nullptr);
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "DDA display-owner device creation failed [0x"sv << util::hex(status).to_string_view() << ']';
+        return -1;
+      }
+      BOOST_LOG(info) << "DDA captures on the display-owner adapter; CPU staging transfers frames to the encoding adapter";
     }
 
     DXGI_ADAPTER_DESC adapter_desc;
@@ -1076,9 +1157,9 @@ namespace platf {
     };
 
     const bool use_duplication = desktop_backend ? *desktop_backend == dxgi::capture_backend_e::duplication :
-                                                  config::video.capture == "ddx" || config::video.capture.empty();
+                                                   config::video.capture == "ddx" || config::video.capture.empty();
     const bool use_wgc = desktop_backend ? *desktop_backend == dxgi::capture_backend_e::wgc :
-                                          config::video.capture == "wgc" || config::video.capture.empty();
+                                           config::video.capture == "wgc" || config::video.capture.empty();
 
     if (use_duplication) {
       if (hwdevice_type == mem_type_e::dxgi) {

@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest'
 import DisplayDeviceOptions from '../../src_assets/common/assets/web/configs/tabs/audiovideo/DisplayDeviceOptions.vue'
 import General from '../../src_assets/common/assets/web/configs/tabs/General.vue'
 import Network from '../../src_assets/common/assets/web/configs/tabs/Network.vue'
+import Advanced from '../../src_assets/common/assets/web/configs/tabs/Advanced.vue'
+import configTabs from '../../src_assets/common/assets/web/configs/config_tabs.json'
 
 const globalOptions = {
   mocks: {
@@ -111,5 +113,29 @@ describe('network configuration', () => {
     expect(tableText).toContain('47989')
     expect(tableText).toContain('48010')
     expect(tableText).not.toContain('NaN')
+  })
+})
+
+describe('hybrid GPU configuration', () => {
+  it.each(['', 'ddx', 'wgc'])('defaults to enabled and can be disabled for capture %s', async capture => {
+    const config = { ...configTabs.find(tab => tab.id === 'advanced').options, capture }
+    const wrapper = mount(Advanced, {
+      props: { platform: 'windows', config },
+      global: { ...globalOptions, stubs: { ...globalOptions.stubs, Checkbox: false } },
+    })
+    const checkbox = wrapper.get('#hybrid_gpu_encoding')
+    expect(checkbox.element.checked).toBe(true)
+    await checkbox.setValue(false)
+    expect(config.hybrid_gpu_encoding).toBe('disabled')
+    await checkbox.setValue(true)
+    expect(config.hybrid_gpu_encoding).toBe('enabled')
+  })
+
+  it('does not offer the Windows adapter setting on other platforms', () => {
+    const wrapper = mount(Advanced, {
+      props: { platform: 'linux', config: { ...configTabs.find(tab => tab.id === 'advanced').options } },
+      global: globalOptions,
+    })
+    expect(wrapper.find('#hybrid_gpu_encoding').exists()).toBe(false)
   })
 })

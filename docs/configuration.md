@@ -2376,6 +2376,29 @@ supported on the current platform.
     </tr>
 </table>
 
+### hybrid_gpu_encoding
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Select the display owner, capture device and encoding adapter independently on Windows hybrid-GPU systems.
+            `adapter_name` selects the encoding adapter even when it has no physical display output. Automatic selection
+            prefers a hardware adapter compatible with `encoder`. Windows.Graphics.Capture and its user-session helper
+            create their devices on the exact encoding adapter LUID. Desktop Duplication captures on the physical
+            display-owner adapter and uses a reusable CPU staging transfer when encoding on another GPU.
+            The physical-output enumeration protection remains active for both capture APIs.
+            With WGC secure-desktop fallback enabled, UAC uses the display-owner DDA device and returning to the
+            interactive desktop recreates WGC on the encoding adapter. Temporary capture failures retry without
+            terminating the active session; a pending secure-desktop permission prompt must still be answered normally.
+            @note{Secure-desktop capture requires Sunshine to run as LocalSystem. Cross-GPU DDA adds readback/upload
+            overhead; WGC does not use that transfer. Disabling this option restores coupled adapter selection.}
+        </td>
+    </tr>
+    <tr><td>Default</td><td colspan="2">enabled</td></tr>
+    <tr><td>Example</td><td colspan="2"><pre>hybrid_gpu_encoding = enabled</pre></td></tr>
+</table>
+
 ### encoder
 
 <table>

@@ -4,9 +4,9 @@
  */
 #ifdef _WIN32
 
-#include <gtest/gtest.h>
+  #include "src/platform/windows/capture_policy.h"
 
-#include "src/platform/windows/capture_policy.h"
+  #include <gtest/gtest.h>
 
 namespace {
   using namespace std::chrono_literals;
@@ -26,6 +26,19 @@ TEST(CapturePolicyTest, OnlyExplicitWgcEnablesDesktopFallback) {
   }
 }
 
+TEST(CapturePolicyTest, EncodingAdapterNeedNotOwnAnOutput) {
+  using platf::dxgi::hybrid_adapter_rank;
+  EXPECT_GT(hybrid_adapter_rank("", 0x10de, 8ull << 30, false), hybrid_adapter_rank("", 0x8086, 0, false));
+  EXPECT_GT(hybrid_adapter_rank("", 0x1002, 8ull << 30, false), hybrid_adapter_rank("", 0x8086, 0, false));
+  EXPECT_LT(hybrid_adapter_rank("nvenc", 0x8086, 0, false), 0);
+  EXPECT_GT(hybrid_adapter_rank("nvenc", 0x10de, 8ull << 30, false), 0);
+  EXPECT_LT(hybrid_adapter_rank("quicksync", 0x10de, 8ull << 30, false), 0);
+  EXPECT_GT(hybrid_adapter_rank("quicksync", 0x8086, 0, false), 0);
+  EXPECT_LT(hybrid_adapter_rank("amdvce", 0x10de, 8ull << 30, false), 0);
+  EXPECT_GT(hybrid_adapter_rank("amdvce", 0x1002, 8ull << 30, false), 0);
+  EXPECT_LT(hybrid_adapter_rank("", 0x1414, 0, true), 0);
+}
+
 TEST(CapturePolicyTest, InitialCaptureUsesWgcOnlyOnTheDefaultDesktop) {
   EXPECT_EQ(capture_backend_for_desktop(input_desktop_e::default_desktop), capture_backend_e::wgc);
   EXPECT_EQ(capture_backend_for_desktop(input_desktop_e::other_desktop), capture_backend_e::duplication);
@@ -34,8 +47,8 @@ TEST(CapturePolicyTest, InitialCaptureUsesWgcOnlyOnTheDefaultDesktop) {
 
 TEST(CapturePolicyTest, NormalDesktopDoesNotReinitializeWgc) {
   capture_switch_t monitor {capture_backend_e::wgc, []() {
-                             return input_desktop_e::default_desktop;
-                           }};
+                              return input_desktop_e::default_desktop;
+                            }};
   const auto start = capture_switch_t::clock_t::time_point {};
   EXPECT_FALSE(monitor.poll(start));
   EXPECT_FALSE(monitor.poll(start + 100ms));
@@ -88,9 +101,9 @@ TEST(CapturePolicyTest, UnavailableDesktopFallsBackWithoutOscillating) {
 TEST(CapturePolicyTest, HighFrameRatesDoNotPollTheDesktopOnEveryFrame) {
   int queries = 0;
   capture_switch_t monitor {capture_backend_e::wgc, [&]() {
-                             ++queries;
-                             return input_desktop_e::default_desktop;
-                           }};
+                              ++queries;
+                              return input_desktop_e::default_desktop;
+                            }};
   const auto start = capture_switch_t::clock_t::time_point {};
   for (int elapsed = 0; elapsed < 100; ++elapsed) {
     EXPECT_FALSE(monitor.poll(start + std::chrono::milliseconds(elapsed)));
@@ -103,8 +116,8 @@ TEST(CapturePolicyTest, HighFrameRatesDoNotPollTheDesktopOnEveryFrame) {
 TEST(CapturePolicyTest, CaptureFailureChecksDesktopBeforeTheNextScheduledPoll) {
   auto desktop = input_desktop_e::default_desktop;
   capture_switch_t monitor {capture_backend_e::wgc, [&]() {
-                             return desktop;
-                           }};
+                              return desktop;
+                            }};
   const auto start = capture_switch_t::clock_t::time_point {};
   EXPECT_FALSE(monitor.poll(start));
   desktop = input_desktop_e::other_desktop;
@@ -114,8 +127,8 @@ TEST(CapturePolicyTest, CaptureFailureChecksDesktopBeforeTheNextScheduledPoll) {
 
 TEST(CapturePolicyTest, UnrelatedCaptureFailureDoesNotSwitchBackends) {
   capture_switch_t monitor {capture_backend_e::wgc, []() {
-                             return input_desktop_e::default_desktop;
-                           }};
+                              return input_desktop_e::default_desktop;
+                            }};
   EXPECT_FALSE(monitor.poll(capture_switch_t::clock_t::time_point {}, true));
 }
 

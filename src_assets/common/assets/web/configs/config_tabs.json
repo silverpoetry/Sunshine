@@ -106,6 +106,7 @@
       "av1_mode": 0,
       "capture": "",
       "wgc_secure_desktop_fallback": "enabled",
+      "hybrid_gpu_encoding": "enabled",
       "encoder": ""
     }
   },
