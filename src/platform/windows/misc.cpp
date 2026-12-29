@@ -457,8 +457,30 @@ namespace platf {
     return "00:00:00:00:00:00"s;
   }
 
+  namespace {
+    /**
+     * @brief Own only handles opened for an actual input desktop transition.
+     * @details CloseDesktop fails while the handle is bound to the calling thread.
+     * Keep the borrowed initial desktop so the worker can restore it before exiting.
+     */
+    struct desktop_binding_t {
+      HDESK initial = nullptr;  ///< Borrowed from GetThreadDesktop, never closed here.
+      HDESK owned = nullptr;  ///< Handle opened by this worker for an actual switch.
+
+      ~desktop_binding_t() {
+        if (owned) {
+          if (initial) {
+            SetThreadDesktop(initial);
+          }
+          CloseDesktop(owned);
+        }
+      }
+    };
+  }  // namespace
+
   /**
-   * @brief Synchronize thread desktop.
+   * @brief Synchronize the calling thread with the current input desktop.
+   * @return Borrowed desktop handle for this thread or null on failure.
    */
   HDESK syncThreadDesktop() {
     auto hDesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
@@ -469,14 +491,37 @@ namespace platf {
       return nullptr;
     }
 
-    if (!SetThreadDesktop(hDesk)) {
-      auto err = GetLastError();
-      BOOST_LOG(error) << "Failed to sync desktop to thread [0x"sv << util::hex(err).to_string_view() << ']';
+    const auto current = GetThreadDesktop(GetCurrentThreadId());
+    // OpenInputDesktop returns a different handle even for the same object.
+    // Avoid rebinding the desktop on every output probe and capture retry.
+    static const auto same_object = reinterpret_cast<decltype(&CompareObjectHandles)>(
+      GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles")
+    );
+    if (current && same_object && same_object(current, hDesk)) {
+      CloseDesktop(hDesk);
+      return current;
     }
 
-    CloseDesktop(hDesk);
-
-    return hDesk;
+    thread_local desktop_binding_t binding;
+    if (!binding.owned) {
+      binding.initial = current;
+    }
+    const bool restoring = binding.initial && same_object && same_object(binding.initial, hDesk);
+    const auto target = restoring ? binding.initial : hDesk;
+    if (!SetThreadDesktop(target)) {
+      const auto err = GetLastError();
+      CloseDesktop(hDesk);
+      BOOST_LOG(error) << "Failed to sync desktop to thread [0x"sv << util::hex(err).to_string_view() << ']';
+      return nullptr;
+    }
+    if (binding.owned) {
+      CloseDesktop(binding.owned);
+    }
+    if (restoring) {
+      CloseDesktop(hDesk);
+    }
+    binding.owned = restoring ? nullptr : hDesk;
+    return target;
   }
 
   /**
