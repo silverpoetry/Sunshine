@@ -26,6 +26,14 @@ namespace rtsp_stream {
   class connection_lifetime_t {
   public:
     /**
+     * @brief Check the previously negotiated startup mode before consuming a command.
+     * @return True only while encrypted connection reuse is active.
+     */
+    [[nodiscard]] bool reusing() const {
+      return persistent;
+    }
+
+    /**
      * @brief Decide whether another request may follow the current authenticated request.
      * @param encrypted Whether authenticated frame boundaries are available.
      * @param command Parsed RTSP command.

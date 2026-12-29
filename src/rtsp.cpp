@@ -477,6 +477,10 @@ namespace rtsp_stream {
       ++read_generation;
       read_deadline.cancel();
       const auto version = getOptionContent(req->options, const_cast<char *>(persistent_connection_header));
+      // A caller which opted into framing can close its side after receiving
+      // the complete PLAY response. Legacy clients still wait for EOF.
+      const bool final_frame = connection_lifetime.reusing() && session->rtsp_cipher.has_value() &&
+                               std::string_view {req->message.request.command} == "PLAY";
       const auto keep_open = connection_lifetime.continue_after(
         session->rtsp_cipher.has_value(), req->message.request.command, version ? version : "");
       handle_data_fn(sock, *session, std::move(req));
@@ -484,11 +488,34 @@ namespace rtsp_stream {
         begin = msg_buf.data();
         crlf = nullptr;
         read();
+      } else if (final_frame && sock.is_open()) {
+        await_peer_close();
       } else {
         boost::system::error_code ec;
         sock.shutdown(boost::asio::socket_base::shutdown_type::shutdown_both, ec);
         sock.close(ec);
       }
+    }
+
+    /**
+     * @brief Let a framed client consume the last response before tearing down TCP.
+     * @details Wait for EOF, unexpected input or a bounded timeout. No further command
+     * is dispatched and the streaming session never waits for this socket.
+     */
+    void await_peer_close() {
+      session.reset();
+      read_deadline.expires_after(2s);
+      read_deadline.async_wait([weak = weak_from_this()](const boost::system::error_code &ec) {
+        if (auto self = weak.lock(); !ec && self) {
+          boost::system::error_code ignored;
+          self->sock.close(ignored);
+        }
+      });
+      sock.async_wait(tcp::socket::wait_read, [self = shared_from_this()](const boost::system::error_code &) {
+        self->read_deadline.cancel();
+        boost::system::error_code ignored;
+        self->sock.close(ignored);
+      });
     }
 
     std::function<void(tcp::socket &sock, launch_session_t &, msg_t &&)> handle_data_fn;  ///< Command dispatcher installed by the RTSP server.
@@ -864,6 +891,30 @@ namespace rtsp_stream {
     listener.acceptor.listen();
     listener.handle_accept(ec);
     probe(listener.io_context, listener.acceptor.local_endpoint());
+  }
+
+  /**
+   * @brief Dispatch PLAY on a private loopback socket with the requested startup mode.
+   * @param io Test event loop.
+   * @param peer Server socket accepted by the test.
+   * @param persistent Whether OPTIONS negotiated encrypted connection reuse.
+   * @param frames Number of commands dispatched, including any unexpected replay.
+   */
+  void test_play_close(asio::io_context &io, tcp::socket peer, bool persistent, int &frames) {
+    auto socket = std::make_shared<socket_t>(io, [&frames](tcp::socket &sock, launch_session_t &session, msg_t &&req) {
+      ++frames;
+      respond(sock, session, nullptr, 200, "OK", req->sequenceNumber, {});
+    });
+    socket->sock = std::move(peer);
+    socket->session = std::make_shared<launch_session_t>();
+    socket->session->rtsp_cipher.emplace(crypto::aes_t(16), false);
+    if (persistent) {
+      socket->connection_lifetime.continue_after(true, "OPTIONS", "1");
+    }
+    msg_t play {new RTSP_MESSAGE {}};
+    play->message.request.command = const_cast<char *>("PLAY");
+    play->sequenceNumber = 7;
+    socket->handle_data(std::move(play));
   }
 
   /**

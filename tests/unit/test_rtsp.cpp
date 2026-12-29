@@ -4,12 +4,12 @@
  */
 
 // test includes
-#include <optional>
-#include <chrono>
 #include "../tests_common.h"
 
 // standard includes
 #include <array>
+#include <chrono>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -74,7 +74,61 @@ namespace rtsp_stream {
    * @param req Request to handle.
    */
   void cmd_play(rtsp_server_t *, boost::asio::ip::tcp::socket &sock, launch_session_t &session, msg_t &&req);
+
+  /**
+   * @brief Exercise a final PLAY response through the actual socket dispatcher.
+   * @param io Test event loop.
+   * @param peer Accepted socket.
+   * @param persistent Whether the client requested encrypted connection reuse.
+   * @param frames Number of dispatched requests.
+   */
+  void test_play_close(boost::asio::io_context &io, boost::asio::ip::tcp::socket peer, bool persistent, int &frames);
 }  // namespace rtsp_stream
+
+/**
+ * @brief Require a complete encrypted response, legacy EOF, and bounded, one-shot peer closure.
+ */
+TEST(RtspResponseTest, FinalEncryptedPlayWaitsOnlyForNegotiatedPeers) {
+  using namespace std::chrono_literals;
+  using boost::asio::ip::tcp;
+  enum class close_mode_e { legacy, peer, timeout, extra_command };
+  for (const auto mode : {close_mode_e::legacy, close_mode_e::peer, close_mode_e::timeout, close_mode_e::extra_command}) {
+    boost::asio::io_context io;
+    tcp::acceptor listener {io, {boost::asio::ip::address_v4::loopback(), 0}};
+    tcp::socket client {io};
+    client.connect(listener.local_endpoint());
+    int dispatched = 0;
+    rtsp_stream::test_play_close(io, listener.accept(), mode != close_mode_e::legacy, dispatched);
+
+    std::array<unsigned char, 24> header {};
+    ASSERT_EQ(boost::asio::read(client, boost::asio::buffer(header)), header.size());
+    ASSERT_EQ(header[0], 0x80);
+    ASSERT_EQ(header[1], 0);
+    ASSERT_EQ(header[2], 0);
+    ASSERT_GT(header[3], 0);
+    std::vector<unsigned char> payload(header[3]);
+    ASSERT_EQ(boost::asio::read(client, boost::asio::buffer(payload)), payload.size());
+    client.non_blocking(true);
+    boost::system::error_code error;
+    client.read_some(boost::asio::buffer(header), error);
+    if (mode == close_mode_e::legacy) {
+      EXPECT_EQ(error, boost::asio::error::eof);
+    } else {
+      EXPECT_EQ(error, boost::asio::error::would_block);
+      if (mode == close_mode_e::peer) {
+        client.shutdown(tcp::socket::shutdown_send);
+      } else if (mode == close_mode_e::extra_command) {
+        boost::asio::write(client, boost::asio::buffer("PLAY", 4));
+      }
+      io.run_for(mode == close_mode_e::timeout ? 3s : 1s);
+      EXPECT_TRUE(io.stopped());
+      client.read_some(boost::asio::buffer(header), error);
+      EXPECT_TRUE(error == boost::asio::error::eof || error == boost::asio::error::connection_reset);
+    }
+    EXPECT_EQ(dispatched, 1);
+  }
+}
+
 
 /**
  * @brief After an accept failure the idle server must accept and close successive clients.
