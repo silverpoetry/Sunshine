@@ -20,7 +20,7 @@ namespace net {
   /**
    * @brief Destroy an ENet host allocated by host_create().
    *
-   * @param host Host name or address to resolve.
+   * @param host Shared control host after the final streaming client has left.
    */
   void free_host(ENetHost *host);
 

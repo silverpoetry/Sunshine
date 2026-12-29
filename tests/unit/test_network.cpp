@@ -6,7 +6,6 @@
 // test includes
 #include "../tests_common.h"
 
-// local includes
 // standard includes
 #include <cstring>
 
@@ -14,6 +13,11 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/udp.hpp>
 
+#ifdef _WIN32
+  #include <windows.h>
+#endif
+
+// local includes
 #include <src/network.h>
 
 namespace {
@@ -228,6 +232,26 @@ TEST_F(BindAddressTest, WildcardAddressFunction) {
   ASSERT_EQ(net::af_to_any_address_string(net::af_e::IPV4), "0.0.0.0");
   ASSERT_EQ(net::af_to_any_address_string(net::af_e::BOTH), "::");
 }
+
+#ifdef _WIN32
+/**
+ * @brief Reopening the shared control host must not retain one qWAVE handle per stream.
+ */
+TEST_F(BindAddressTest, RepeatedControlHostCreationReleasesQosHandles) {
+  config::sunshine.bind_address = "127.0.0.1";
+  ENetAddress addr {};
+  // Warm up Winsock and lazy DLL loads before sampling process-wide counts.
+  ASSERT_TRUE(net::host_create(net::af_e::IPV4, addr, 0));
+  DWORD before = 0;
+  ASSERT_TRUE(GetProcessHandleCount(GetCurrentProcess(), &before));
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_TRUE(net::host_create(net::af_e::IPV4, addr, 0));
+  }
+  DWORD after = 0;
+  ASSERT_TRUE(GetProcessHandleCount(GetCurrentProcess(), &after));
+  EXPECT_LE(after, before + 4) << "Unexpected handle growth after 32 control hosts";
+}
+#endif
 
 /**
  * @brief Test that host_create binds an ENet host on an available loopback port.

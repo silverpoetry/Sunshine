@@ -5,6 +5,8 @@
 // standard includes
 #include <algorithm>
 #include <sstream>
+
+// lib includes
 #include <boost/algorithm/string/predicate.hpp>
 
 // local includes
@@ -258,7 +260,8 @@ namespace net {
   }
 
   /**
-   * @brief Destroy an ENet host allocated by host_create().
+   * @brief Disconnect peers and release the control host's socket and Windows QoS flow.
+   * @param host ENet host whose control worker has stopped.
    */
   void free_host(ENetHost *host) {
     std::for_each(host->peers, host->peers + host->peerCount, [](ENetPeer &peer_ref) {
@@ -269,6 +272,12 @@ namespace net {
       }
     });
 
+#ifdef _WIN32
+    // ENet stores the qWAVE handle globally. Its socket destructor closes only
+    // the socket, and the next enable would overwrite the outstanding handle.
+    // The control host is shared by all clients and outlives the final peer.
+    enet_socket_set_option(host->socket, ENET_SOCKOPT_QOS, 0);
+#endif
     enet_host_destroy(host);
   }
 
