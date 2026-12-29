@@ -492,13 +492,14 @@ namespace platf::virtualhid {
   }
 
   client_context_t::client_context_t(input_context_t &input):
-      global {&input} {
-    if (!global->runtime) {
+      global {&input} {}
+
+  void client_context_t::ensure_touch() {
+    if (touch_attempted || !global->runtime) {
       return;
     }
-
-    const auto &capabilities = global->runtime->capabilities();
-    if (capabilities.supports_touchscreen) {
+    touch_attempted = true;
+    if (global->runtime->capabilities().supports_touchscreen) {
       lvh::CreateTouchscreenOptions options;
       options.profile = lvh::profiles::touchscreen();
       options.stable_id = "sunshine-touchscreen";
@@ -509,7 +510,14 @@ namespace platf::virtualhid {
         log_failure("create libvirtualhid touchscreen"sv, created.status);
       }
     }
-    if (capabilities.supports_pen_tablet) {
+  }
+
+  void client_context_t::ensure_pen() {
+    if (pen_attempted || !global->runtime) {
+      return;
+    }
+    pen_attempted = true;
+    if (global->runtime->capabilities().supports_pen_tablet) {
       lvh::CreatePenTabletOptions options;
       options.profile = lvh::profiles::pen_tablet();
       options.stable_id = "sunshine-pen-tablet";
@@ -850,7 +858,13 @@ namespace platf::virtualhid {
 
   void touch_update(client_context_t &context, const touch_port_t &touch_port, const touch_input_t &touch) {
     if (!context.touch) {
-      return;
+      if (touch.eventType != LI_TOUCH_EVENT_DOWN && touch.eventType != LI_TOUCH_EVENT_HOVER && touch.eventType != LI_TOUCH_EVENT_MOVE) {
+        return;
+      }
+      context.ensure_touch();
+      if (!context.touch) {
+        return;
+      }
     }
 
     switch (touch.eventType) {
@@ -894,7 +908,14 @@ namespace platf::virtualhid {
 
   void pen_update(client_context_t &context, const touch_port_t &touch_port, const pen_input_t &pen) {
     if (!context.pen) {
-      return;
+      if (pen.eventType != LI_TOUCH_EVENT_DOWN && pen.eventType != LI_TOUCH_EVENT_HOVER &&
+          pen.eventType != LI_TOUCH_EVENT_MOVE && pen.eventType != LI_TOUCH_EVENT_BUTTON_ONLY) {
+        return;
+      }
+      context.ensure_pen();
+      if (!context.pen) {
+        return;
+      }
     }
 
     const auto pen_buttons = static_cast<std::byte>(pen.penButtons);

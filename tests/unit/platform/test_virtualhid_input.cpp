@@ -115,8 +115,8 @@ namespace {
       ASSERT_NE(context_->runtime, nullptr);
       ASSERT_NE(context_->keyboard, nullptr);
       ASSERT_NE(context_->mouse, nullptr);
-      ASSERT_NE(client_->touch, nullptr);
-      ASSERT_NE(client_->pen, nullptr);
+      ASSERT_EQ(client_->touch, nullptr);
+      ASSERT_EQ(client_->pen, nullptr);
     }
 
     /**
@@ -210,14 +210,14 @@ namespace {
 
 }  // namespace
 
-TEST_F(VirtualHidDeviceTest, CreatesEveryDeviceWithFakeRuntime) {
+TEST_F(VirtualHidDeviceTest, CreatesOnlySharedDevicesOnStartup) {
   EXPECT_EQ(context()->runtime->backend_kind(), lvh::BackendKind::fake);
   EXPECT_EQ(context()->runtime->capabilities().backend_name, "fake");
   EXPECT_TRUE(context()->runtime->capabilities().supports_gamepad);
   EXPECT_TRUE(context()->keyboard->is_open());
   EXPECT_TRUE(context()->mouse->is_open());
-  EXPECT_TRUE(client()->touch->is_open());
-  EXPECT_TRUE(client()->pen->is_open());
+  EXPECT_EQ(client()->touch, nullptr);
+  EXPECT_EQ(client()->pen, nullptr);
 
   const auto runtime = platf::virtualhid::create_runtime(lvh::BackendKind::fake);
   ASSERT_NE(runtime, nullptr);
@@ -721,10 +721,45 @@ TEST_F(VirtualHidDeviceTest, TranslatesMouseAndKeyboardInput) {
   platf::virtualhid::unicode(*context(), text.data(), static_cast<int>(text.size()));
 }
 
+TEST_F(VirtualHidDeviceTest, CreatesPointerDevicesOnlyForActiveInputAndReleasesThemWithTheirClient) {
+  const platf::touch_port_t viewport {10, 20, 800, 600, 400, 300};
+  const auto baseline = context()->runtime->active_device_count();
+  {
+    platf::virtualhid::client_context_t stream {*context()};
+    for (const auto event : {LI_TOUCH_EVENT_UP, LI_TOUCH_EVENT_CANCEL, LI_TOUCH_EVENT_HOVER_LEAVE, LI_TOUCH_EVENT_CANCEL_ALL}) {
+      platf::virtualhid::touch_update(stream, viewport, {static_cast<std::uint8_t>(event)});
+      platf::virtualhid::pen_update(stream, viewport, {static_cast<std::uint8_t>(event)});
+    }
+    EXPECT_FALSE(stream.touch_attempted);
+    EXPECT_FALSE(stream.pen_attempted);
+    EXPECT_EQ(context()->runtime->active_device_count(), baseline);
+
+    const platf::touch_input_t touch {LI_TOUCH_EVENT_MOVE, 0, 7, 0.25F, 0.5F, 0.5F, 2.0F, 1.0F};
+    platf::virtualhid::touch_update(stream, viewport, touch);
+    ASSERT_NE(stream.touch, nullptr);
+    EXPECT_TRUE(stream.touch->is_open());
+    EXPECT_EQ(stream.pen, nullptr);
+    const auto *device = stream.touch.get();
+    platf::virtualhid::touch_update(stream, viewport, touch);
+    EXPECT_EQ(stream.touch.get(), device);
+    EXPECT_EQ(context()->runtime->active_device_count(), baseline + 1);
+
+    platf::virtualhid::pen_update(stream, viewport, {LI_TOUCH_EVENT_BUTTON_ONLY, LI_TOOL_TYPE_PEN, LI_PEN_BUTTON_PRIMARY});
+    ASSERT_NE(stream.pen, nullptr);
+    EXPECT_TRUE(stream.pen->is_open());
+    EXPECT_EQ(context()->runtime->active_device_count(), baseline + 2);
+    EXPECT_EQ(client()->pen, nullptr);
+    EXPECT_EQ(client()->touch, nullptr);
+  }
+  EXPECT_EQ(context()->runtime->active_device_count(), baseline);
+}
+
 TEST_F(VirtualHidDeviceTest, TranslatesTouchscreenLifecycleAndGeometry) {
   const platf::touch_port_t viewport {10, 20, 800, 600, 400, 300};
   platf::touch_input_t touch {LI_TOUCH_EVENT_DOWN, 100, 7, -0.1F, 1.1F, 1.2F, 15.0F, 10.0F};
   platf::virtualhid::touch_update(*client(), viewport, touch);
+  ASSERT_NE(client()->touch, nullptr);
+  EXPECT_EQ(client()->pen, nullptr);
   auto contact = client()->touch->last_submitted_contact();
   EXPECT_EQ(contact.id, 7);
   EXPECT_FLOAT_EQ(contact.x, 0.0F);
@@ -804,6 +839,8 @@ TEST_F(VirtualHidDeviceTest, TranslatesPenButtonsToolsAndTransitions) {
     0.0F,
   };
   platf::virtualhid::pen_update(*client(), viewport, pen);
+  ASSERT_NE(client()->pen, nullptr);
+  EXPECT_EQ(client()->touch, nullptr);
   auto state = client()->pen->last_submitted_tool();
   EXPECT_EQ(state.tool, lvh::PenToolType::pen);
   EXPECT_FLOAT_EQ(state.x, 0.0F);
@@ -940,10 +977,12 @@ TEST_F(VirtualHidDeviceTest, PlatformWrappersForwardToVirtualHidContext) {
   auto platform_client = platf::allocate_client_input_context(platform_input);
   ASSERT_NE(platform_client, nullptr);
   auto &platform_client_context = platf::virtualhid::get_client_context(platform_client.get());
-  ASSERT_NE(platform_client_context.touch, nullptr);
-  ASSERT_NE(platform_client_context.pen, nullptr);
+  EXPECT_EQ(platform_client_context.touch, nullptr);
+  EXPECT_EQ(platform_client_context.pen, nullptr);
   platf::touch_update(platform_client.get(), viewport, {LI_TOUCH_EVENT_DOWN, 0, 1, 0.25F, 0.5F, 1.0F, 2.0F, 1.0F});
+  ASSERT_NE(platform_client_context.touch, nullptr);
   EXPECT_EQ(platform_client_context.touch->last_submitted_contact().id, 1);
   platf::pen_update(platform_client.get(), viewport, {LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN, 0, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN, 0.25F, 0.5F, 0.5F, 0.0F, 0.0F});
+  ASSERT_NE(platform_client_context.pen, nullptr);
   EXPECT_EQ(platform_client_context.pen->last_submitted_tool().tool, lvh::PenToolType::pen);
 }

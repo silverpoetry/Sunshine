@@ -57,12 +57,26 @@ namespace platf::virtualhid {
    */
   struct client_context_t {
     /**
-     * @brief Create per-client libvirtualhid devices.
+     * @brief Retain the global context without allocating unused per-stream devices.
      *
      * @param input Global input context.
      */
     explicit client_context_t(input_context_t &input);
 
+    /**
+     * @brief Open a touchscreen on the first contact handled by this stream's input worker.
+     * @details Creating Windows synthetic devices on every connection retains raw input
+     * handles even on streams that only use mouse, keyboard or gamepad input.
+     */
+    void ensure_touch();
+
+    /**
+     * @brief Open a pen tablet only when this stream delivers its first pen event.
+     */
+    void ensure_pen();
+
+    bool touch_attempted = false;  ///< Do not retry failed device creation at input packet rate.
+    bool pen_attempted = false;  ///< A pen failure leaves touch input independent.
     input_context_t *global = nullptr;  ///< Shared global input context.
     std::unique_ptr<lvh::Touchscreen> touch;  ///< Per-client touchscreen.
     std::unique_ptr<lvh::PenTablet> pen;  ///< Per-client pen tablet.
