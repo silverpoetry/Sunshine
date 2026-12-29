@@ -15,14 +15,21 @@ endif()
 SET(CPACK_NSIS_EXTRA_INSTALL_COMMANDS
         "${CPACK_NSIS_EXTRA_INSTALL_COMMANDS}
         ${NSIS_LOGSET_COMMAND}
-        IfSilent +3 0
         nsExec::ExecToLog \
-          'powershell -ExecutionPolicy Bypass \
-          -File \\\"$INSTDIR\\\\scripts\\\\sunshine-setup.ps1\\\" -Action install'
-        Goto +2
-        nsExec::ExecToLog \
-          'powershell -ExecutionPolicy Bypass \
+          'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass \
           -File \\\"$INSTDIR\\\\scripts\\\\sunshine-setup.ps1\\\" -Action install -Silent'
+        Pop $0
+        StrCmp $0 \\\"0\\\" sunshine_setup_succeeded
+        Call SunshineRecoverUpgrade
+        SetErrorLevel 1
+        Abort \\\"Sunshine setup failed; recovery attempted. See setup logs.\\\"
+        sunshine_setup_succeeded:
+        nsExec::ExecToLog 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\\"$PLUGINSDIR\\\\sunshine-upgrade.ps1\\\" -Action Complete -RootDir \\\"$INSTDIR\\\" -StatePath \\\"$PLUGINSDIR\\\\sunshine-upgrade.json\\\"'
+        Pop $0
+        StrCmp $0 \\\"0\\\" install_done
+        Call SunshineRecoverUpgrade
+        SetErrorLevel 1
+        Abort \\\"Sunshine upgrade completion failed; recovery attempted.\\\"
         install_done:
         ")
 
@@ -58,7 +65,27 @@ set(CPACK_NSIS_DELETE_ICONS_EXTRA
         ")
 
 # Checking for previous installed versions
-set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL "ON")
+set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL "OFF")
+
+# Keep the stock template, inserting only a pre-component transaction section.
+# In component installers CPack's normal preinstall hook is after file extraction.
+file(READ "${CMAKE_ROOT}/Modules/Internal/CPack/NSIS.template.in" _sunshine_nsis_template)
+string(REPLACE "!include \"MUI.nsh\""
+    "!include \"MUI.nsh\"\n!define MUI_CUSTOMFUNCTION_ABORT SunshineRecoverUpgrade"
+    _sunshine_nsis_template "${_sunshine_nsis_template}")
+string(FIND "${_sunshine_nsis_template}" "@CPACK_NSIS_COMPONENT_SECTIONS@" _sunshine_component_marker)
+if(_sunshine_component_marker EQUAL -1)
+    message(FATAL_ERROR "CPack NSIS template changed: missing component insertion point")
+endif()
+file(READ "${CMAKE_CURRENT_LIST_DIR}/windows_upgrade.nsh.in" _sunshine_upgrade_section)
+file(TO_NATIVE_PATH "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/sunshine-upgrade.ps1" SUNSHINE_UPGRADE_SCRIPT_NATIVE)
+string(CONFIGURE "${_sunshine_upgrade_section}" _sunshine_upgrade_section @ONLY)
+string(REPLACE "@CPACK_NSIS_COMPONENT_SECTIONS@"
+    "${_sunshine_upgrade_section}\n@CPACK_NSIS_COMPONENT_SECTIONS@"
+    _sunshine_nsis_template "${_sunshine_nsis_template}")
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/nsis-upgrade-template")
+file(WRITE "${CMAKE_BINARY_DIR}/nsis-upgrade-template/NSIS.template.in" "${_sunshine_nsis_template}")
+set(CPACK_MODULE_PATH "${CMAKE_BINARY_DIR}/nsis-upgrade-template;${CMAKE_MODULE_PATH}")
 
 set(CPACK_NSIS_HELP_LINK "https://docs.lizardbyte.dev/projects/sunshine/latest/md_docs_2getting__started.html")
 set(CPACK_NSIS_URL_INFO_ABOUT "${CMAKE_PROJECT_HOMEPAGE_URL}")

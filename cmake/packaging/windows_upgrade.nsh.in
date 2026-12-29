@@ -1,0 +1,24 @@
+; This hidden section runs after the user clicks Install, BEFORE any component
+; extracts files. CPACK_NSIS_EXTRA_PREINSTALL_COMMANDS runs too late for components.
+Section "-Prepare Sunshine upgrade"
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\sunshine-upgrade.ps1 "@SUNSHINE_UPGRADE_SCRIPT_NATIVE@"
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\sunshine-upgrade.ps1" -Action Prepare -RootDir "$INSTDIR" -StatePath "$PLUGINSDIR\sunshine-upgrade.json"'
+  Pop $0
+  StrCmp $0 "0" sunshine_upgrade_prepared
+  Call SunshineRecoverUpgrade
+  SetErrorLevel 1
+  Abort "Cannot prepare Sunshine upgrade. See %TEMP%\Sunshine-upgrade-error.log."
+  sunshine_upgrade_prepared:
+SectionEnd
+
+Function SunshineRecoverUpgrade
+  IfFileExists "$PLUGINSDIR\sunshine-upgrade.json" 0 sunshine_recovery_done
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\sunshine-upgrade.ps1" -Action Recover -RootDir "$INSTDIR" -StatePath "$PLUGINSDIR\sunshine-upgrade.json"'
+  Pop $0
+  sunshine_recovery_done:
+FunctionEnd
+
+Function .onInstFailed
+  Call SunshineRecoverUpgrade
+FunctionEnd
