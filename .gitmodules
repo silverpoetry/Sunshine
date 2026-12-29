@@ -19,8 +19,8 @@
 	branch = master
 [submodule "third-party/libvirtualhid"]
 	path = third-party/libvirtualhid
-	url = https://github.com/LizardByte/libvirtualhid.git
-	branch = master
+	url = https://github.com/silverpoetry/libvirtualhid.git
+	branch = codex/broker-availability-20261229
 [submodule "third-party/lizardbyte-common"]
 	path = third-party/lizardbyte-common
 	url = https://github.com/LizardByte/lizardbyte-common.git
@@ -28,7 +28,7 @@
 [submodule "third-party/moonlight-common-c"]
 	path = third-party/moonlight-common-c
 	url = https://github.com/silverpoetry/moonlight-common-c.git
-	branch = unified
+	branch = codex/rtsp-sync-20261229
 [submodule "third-party/nvapi"]
 	path = third-party/nvapi
 	url = https://github.com/NVIDIA/nvapi.git
@@ -39,8 +39,8 @@
 	branch = master
 [submodule "third-party/Simple-Web-Server"]
 	path = third-party/Simple-Web-Server
-	url = https://github.com/LizardByte-infrastructure/Simple-Web-Server.git
-	branch = master
+	url = https://github.com/silverpoetry/Simple-Web-Server.git
+	branch = codex/streaming-responses-20261229
 [submodule "third-party/TPCircularBuffer"]
 	path = third-party/TPCircularBuffer
 	url = https://github.com/michaeltyson/TPCircularBuffer.git
