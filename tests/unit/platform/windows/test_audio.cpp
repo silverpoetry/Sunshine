@@ -8,6 +8,9 @@
 
 #ifdef _WIN32
   // standard includes
+  #include <chrono>
+  #include <cstdint>
+  #include <optional>
   #include <cstring>
 
   // platform includes
@@ -17,11 +20,16 @@
   // local includes
   #include "src/platform/common.h"
 
+namespace platf::audio {
+  std::int64_t device_period_to_ms(std::int64_t period);
+}
+
 namespace platf::audio::tests {
   bool sink_device_available(const std::string &sink, IMMDeviceEnumerator *device_enum);
   bool microphone_available(const std::string &assigned_sink, const std::string &configured_sink, IMMDeviceEnumerator *device_enum);
   bool capture_follows_default_device(IMMDeviceEnumerator *device_enum, IMMDevice *capture_device);
   capture_e simulate_default_device_change(bool follows_default_device, bool install_callback, bool render_device_changed, int &callback_count);
+  std::optional<std::chrono::steady_clock::duration> capture_idle_endpoint(std::int64_t device_period, int frame_count);
 }  // namespace platf::audio::tests
 
 namespace {
@@ -366,5 +374,21 @@ TEST(WindowsAudioTest, DefaultChangeWithoutCallbackStillReinitializes) {
     platf::capture_e::reinit
   );
   EXPECT_EQ(callback_count, 0);
+}
+
+TEST(WindowsAudioTest, ConvertsDevicePeriodsToWholeMilliseconds) {
+  EXPECT_EQ(platf::audio::device_period_to_ms(100'000), 10);
+  EXPECT_EQ(platf::audio::device_period_to_ms(100'001), 11);
+}
+
+TEST(WindowsAudioTest, ContinuousAudioFillsAnIdleEndpointInRealTime) {
+  using namespace std::chrono_literals;
+
+  // 60 frames of 5 ms are 300 ms of audio.
+  const auto elapsed = platf::audio::tests::capture_idle_endpoint(100000, 60);
+
+  ASSERT_TRUE(elapsed);
+  EXPECT_GE(*elapsed, 200ms);
+  EXPECT_LE(*elapsed, 1s);
 }
 #endif
