@@ -40,6 +40,7 @@ typedef enum _D3DKMT_GPU_PREFERENCE_QUERY_STATE : DWORD {
 } D3DKMT_GPU_PREFERENCE_QUERY_STATE;  ///< Alias for D3 DKMT GPU PREFERENCE QUERY STATE.
 
 #include "display.h"
+#include "dxgi_enumeration.h"
 #include "misc.h"
 #include "src/config.h"
 #include "src/display_device.h"
@@ -516,27 +517,23 @@ namespace platf::dxgi {
     auto adapter_name = utf_utils::from_utf8(config::video.adapter_name);
     auto output_name = utf_utils::from_utf8(display_name);
 
-    adapter_t::pointer adapter_p;
     for (int tries = 0; tries < 2; ++tries) {
-      for (int x = 0; factory->EnumAdapters1(x, &adapter_p) != DXGI_ERROR_NOT_FOUND; ++x) {
-        dxgi::adapter_t adapter_tmp {adapter_p};
+      status = for_each_adapter<adapter_t>(factory.get(), [&](adapter_t &adapter_tmp) {
 
         DXGI_ADAPTER_DESC1 adapter_desc;
         adapter_tmp->GetDesc1(&adapter_desc);
 
         if (!adapter_name.empty() && adapter_desc.Description != adapter_name) {
-          continue;
+          return true;
         }
 
-        dxgi::output_t::pointer output_p;
-        for (int y = 0; adapter_tmp->EnumOutputs(y, &output_p) != DXGI_ERROR_NOT_FOUND; ++y) {
-          dxgi::output_t output_tmp {output_p};
+        const HRESULT outputs_status = for_each_output<output_t>(adapter_tmp.get(), [&](output_t &output_tmp) {
 
           DXGI_OUTPUT_DESC desc;
           output_tmp->GetDesc(&desc);
 
           if (!output_name.empty() && desc.DeviceName != output_name) {
-            continue;
+            return true;
           }
 
           if (desc.AttachedToDesktop && (!validate_dxgi_duplication || test_dxgi_duplication(adapter_tmp, output_tmp, false))) {
@@ -561,14 +558,24 @@ namespace platf::dxgi {
             offset_x -= GetSystemMetrics(SM_XVIRTUALSCREEN);
             offset_y -= GetSystemMetrics(SM_YVIRTUALSCREEN);
 
-            break;
+            return false;
           }
+
+          return true;
+        });
+        if (FAILED(outputs_status)) {
+          BOOST_LOG(error) << "Failed to enumerate DXGI outputs [0x"sv << util::hex(outputs_status).to_string_view() << ']';
         }
 
         if (output) {
           adapter = std::move(adapter_tmp);
-          break;
+          return false;
         }
+
+        return true;
+      });
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Failed to enumerate DXGI adapters [0x"sv << util::hex(status).to_string_view() << ']';
       }
 
       if (output) {
@@ -597,6 +604,7 @@ namespace platf::dxgi {
       D3D_FEATURE_LEVEL_9_1
     };
 
+    IDXGIAdapter *adapter_p;
     status = adapter->QueryInterface(IID_IDXGIAdapter, (void **) &adapter_p);
     if (FAILED(status)) {
       BOOST_LOG(error) << "Failed to query IDXGIAdapter interface"sv;
@@ -1100,9 +1108,65 @@ namespace platf {
     return nullptr;
   }
 
-  std::vector<std::string> display_names(mem_type_e) {
+  std::vector<std::string> dxgi::enum_display_names(IDXGIFactory1 *factory, const output_probe_t &can_capture) {
     std::vector<std::string> display_names;
 
+    auto outputs_status = S_OK;
+    const HRESULT status = for_each_adapter<adapter_t>(factory, [&](adapter_t &adapter) {  // NOSONAR(cpp:S1188): the lambda is the body of the enumeration loop.
+      DXGI_ADAPTER_DESC1 adapter_desc;
+      adapter->GetDesc1(&adapter_desc);
+
+      BOOST_LOG(debug)
+        << std::endl
+        << "====== ADAPTER ====="sv << std::endl
+        << "Device Name      : "sv << utf_utils::to_utf8(adapter_desc.Description) << std::endl
+        << "Device Vendor ID : 0x"sv << util::hex(adapter_desc.VendorId).to_string_view() << std::endl
+        << "Device Device ID : 0x"sv << util::hex(adapter_desc.DeviceId).to_string_view() << std::endl
+        << "Device Video Mem : "sv << adapter_desc.DedicatedVideoMemory / 1048576 << " MiB"sv << std::endl
+        << "Device Sys Mem   : "sv << adapter_desc.DedicatedSystemMemory / 1048576 << " MiB"sv << std::endl
+        << "Share Sys Mem    : "sv << adapter_desc.SharedSystemMemory / 1048576 << " MiB"sv << std::endl
+        << std::endl
+        << "    ====== OUTPUT ======"sv << std::endl;
+
+      outputs_status = for_each_output<output_t>(adapter.get(), [&](output_t &output) {
+        DXGI_OUTPUT_DESC desc;
+        output->GetDesc(&desc);
+
+        auto device_name = utf_utils::to_utf8(desc.DeviceName);
+
+        auto width = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
+        auto height = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
+
+        BOOST_LOG(debug)
+          << "    Output Name       : "sv << device_name << std::endl
+          << "    AttachedToDesktop : "sv << (desc.AttachedToDesktop ? "yes"sv : "no"sv) << std::endl
+          << "    Resolution        : "sv << width << 'x' << height << std::endl
+          << std::endl;
+
+        // Don't include the display in the list if we can't actually capture it
+        if (desc.AttachedToDesktop && can_capture(adapter, output)) {
+          display_names.emplace_back(std::move(device_name));
+        }
+
+        return true;
+      });
+
+      return SUCCEEDED(outputs_status);
+    });
+
+    if (FAILED(outputs_status)) {
+      BOOST_LOG(error) << "Failed to enumerate DXGI outputs [0x"sv << util::hex(outputs_status).to_string_view() << ']';
+      return {};
+    }
+    if (FAILED(status)) {
+      BOOST_LOG(error) << "Failed to enumerate DXGI adapters [0x"sv << util::hex(status).to_string_view() << ']';
+      return {};
+    }
+
+    return display_names;
+  }
+
+  std::vector<std::string> display_names(mem_type_e) {
     HRESULT status;
 
     BOOST_LOG(debug) << "Detecting monitors..."sv;
@@ -1124,51 +1188,10 @@ namespace platf {
       return {};
     }
 
-    dxgi::adapter_t::pointer adapter_p;
-    for (int x = 0; factory->EnumAdapters1(x, &adapter_p) != DXGI_ERROR_NOT_FOUND; ++x) {
-      dxgi::adapter_t adapter {adapter_p};
-      DXGI_ADAPTER_DESC1 adapter_desc;
-      adapter->GetDesc1(&adapter_desc);
-
-      BOOST_LOG(debug)
-        << std::endl
-        << "====== ADAPTER ====="sv << std::endl
-        << "Device Name      : "sv << utf_utils::to_utf8(adapter_desc.Description) << std::endl
-        << "Device Vendor ID : 0x"sv << util::hex(adapter_desc.VendorId).to_string_view() << std::endl
-        << "Device Device ID : 0x"sv << util::hex(adapter_desc.DeviceId).to_string_view() << std::endl
-        << "Device Video Mem : "sv << adapter_desc.DedicatedVideoMemory / 1048576 << " MiB"sv << std::endl
-        << "Device Sys Mem   : "sv << adapter_desc.DedicatedSystemMemory / 1048576 << " MiB"sv << std::endl
-        << "Share Sys Mem    : "sv << adapter_desc.SharedSystemMemory / 1048576 << " MiB"sv << std::endl
-        << std::endl
-        << "    ====== OUTPUT ======"sv << std::endl;
-
-      dxgi::output_t::pointer output_p {};
-      for (int y = 0; adapter->EnumOutputs(y, &output_p) != DXGI_ERROR_NOT_FOUND; ++y) {
-        dxgi::output_t output {output_p};
-
-        DXGI_OUTPUT_DESC desc;
-        output->GetDesc(&desc);
-
-        auto device_name = utf_utils::to_utf8(desc.DeviceName);
-
-        auto width = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
-        auto height = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
-
-        BOOST_LOG(debug)
-          << "    Output Name       : "sv << device_name << std::endl
-          << "    AttachedToDesktop : "sv << (desc.AttachedToDesktop ? "yes"sv : "no"sv) << std::endl
-          << "    Resolution        : "sv << width << 'x' << height << std::endl
-          << std::endl;
-
-        // WGC does not rely on Desktop Duplication, so avoid a redundant
-        // DuplicateOutput() probe on WGC-only startup.
-        if (desc.AttachedToDesktop && (!validate_dxgi_duplication || dxgi::test_dxgi_duplication(adapter, output, true))) {
-          display_names.emplace_back(std::move(device_name));
-        }
-      }
-    }
-
-    return display_names;
+    return dxgi::enum_display_names(factory.get(), [validate_dxgi_duplication](dxgi::adapter_t &adapter, dxgi::output_t &output) {
+      // WGC-only capture must not require a Desktop Duplication probe.
+      return !validate_dxgi_duplication || dxgi::test_dxgi_duplication(adapter, output, true);
+    });
   }
 
   /**
